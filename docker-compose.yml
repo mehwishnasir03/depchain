@@ -30,6 +30,7 @@ services:
     environment:
       DATABASE_URL: ${DATABASE_URL}
       ENVIRONMENT: ${ENVIRONMENT:-development}
+      GITHUB_TOKEN: ${GITHUB_TOKEN}
     volumes:
       - ./backend/app:/app/app
       - ./backend/alembic.ini:/app/alembic.ini
