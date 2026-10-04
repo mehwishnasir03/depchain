@@ -28,3 +28,16 @@ class DiscoveryResult(BaseModel):
     total_stored: int
     latest_version_tag: str | None
     releases: list[ReleaseRead]
+
+
+class ManualReleaseCreate(BaseModel):
+    """Request body for a hand-entered release (Bitcoin Core).
+
+    Deliberately declares types only. Format validation lives in
+    ``adapters/bitcoin_core.py`` so it applies to every caller and can produce
+    specific error messages instead of a generic schema error.
+    """
+
+    version_tag: str
+    commit_sha: str
+    released_at: datetime
