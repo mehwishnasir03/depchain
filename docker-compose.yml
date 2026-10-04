@@ -37,6 +37,11 @@ services:
       - ./backend/alembic:/app/alembic
       - ./backend/scripts:/app/scripts
       - ./backend/tests:/app/tests
+      # The backend code here is trusted; the source it downloads is NOT. This
+      # socket lets the trusted backend ask the daemon to start a *separate*,
+      # sandboxed, unprivileged container for untrusted repository code, so
+      # that code never runs on the host or inside this container.
+      - /var/run/docker.sock:/var/run/docker.sock
 
 volumes:
   depchain_pgdata:
