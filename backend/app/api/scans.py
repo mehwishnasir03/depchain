@@ -6,18 +6,27 @@ from sqlalchemy.orm import Session
 from app.db.models import (
     Dependency,
     DependencyVersion,
+    Finding,
     Release,
     ReleaseDependency,
     Scan,
+    Vulnerability,
 )
 from app.db.session import SessionLocal, get_db
 from app.pipeline import fetch, sbom as sbom_pipeline
+from app.pipeline import vuln_match
+from app.pipeline.osv_client import OSV_API_BASE
 from app.schemas.sbom import (
     DependencyEntry,
     DependencyList,
     SbomAccepted,
 )
 from app.schemas.scan import FetchAccepted, ScanRead
+from app.schemas.vuln import (
+    FindingEntry,
+    FindingList,
+    VulnScanAccepted,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -196,6 +205,143 @@ def list_dependencies(
                 depth=link.depth,
             )
             for link, version, dependency in results
+        ],
+        warnings=list(state.get("warnings") or []),
+    )
+
+
+def _run_vuln_in_background(scan_id: int) -> None:
+    """Match vulnerabilities on a fresh session, outside the request's session."""
+    db = SessionLocal()
+    try:
+        scan = db.get(Scan, scan_id)
+        if scan is None:
+            logger.error("Scan %s vanished before vulnerability matching", scan_id)
+            return
+        vuln_match.match_vulnerabilities(db, scan)
+    except Exception:  # noqa: BLE001 - never let a background task escape
+        logger.exception("Unhandled error matching vulnerabilities for scan %s", scan_id)
+    finally:
+        db.close()
+
+
+@router.post("/scans/{scan_id}/vulnerabilities", response_model=VulnScanAccepted)
+def start_vulnerabilities(
+    scan_id: int,
+    background: BackgroundTasks,
+    db: Session = Depends(get_db),
+) -> VulnScanAccepted:
+    scan = db.get(Scan, scan_id)
+    if scan is None:
+        raise HTTPException(
+            status_code=404, detail=f"Scan with id {scan_id} not found"
+        )
+    if scan.status != fetch.STATUS_SUCCEEDED:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                f"scan {scan_id} is '{scan.status}'; vulnerability matching "
+                f"requires a successful fetch ('{fetch.STATUS_SUCCEEDED}')"
+            ),
+        )
+    if (scan.config_json or {}).get("sbom", {}).get("status") != "succeeded":
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                f"scan {scan_id} has no successful SBOM; run the SBOM step first"
+            ),
+        )
+
+    background.add_task(_run_vuln_in_background, scan_id)
+    logger.info("Queued vulnerability matching for scan %s", scan_id)
+    return VulnScanAccepted(
+        scan_id=scan_id,
+        status=vuln_match.STATUS_PENDING,
+        osv_api_base_url=vuln_match.OSV_API_BASE,
+    )
+
+
+@router.get("/scans/{scan_id}/findings", response_model=FindingList)
+def list_findings(
+    scan_id: int,
+    db: Session = Depends(get_db),
+    min_cvss: float | None = Query(
+        default=None, ge=0.0, le=10.0,
+        description="Only findings whose CVSS base score is at least this value",
+    ),
+    kev_only: bool = Query(
+        default=False, description="Only findings on the CISA KEV catalog"
+    ),
+    limit: int = Query(default=200, ge=1, le=5000),
+    offset: int = Query(default=0, ge=0),
+) -> FindingList:
+    scan = db.get(Scan, scan_id)
+    if scan is None:
+        raise HTTPException(
+            status_code=404, detail=f"Scan with id {scan_id} not found"
+        )
+
+    rows = (
+        db.query(Finding, Vulnerability, DependencyVersion, Dependency, ReleaseDependency)
+        .join(Vulnerability, Vulnerability.id == Finding.vulnerability_id)
+        .join(DependencyVersion, DependencyVersion.id == Finding.dependency_version_id)
+        .join(Dependency, Dependency.id == DependencyVersion.dependency_id)
+        .join(
+            ReleaseDependency,
+            ReleaseDependency.dependency_version_id == Finding.dependency_version_id,
+        )
+        .filter(Finding.scan_id == scan_id)
+        .filter(ReleaseDependency.scan_id == scan_id)
+    )
+    if min_cvss is not None:
+        rows = rows.filter(
+            Vulnerability.cvss_score.isnot(None),
+            Vulnerability.cvss_score >= min_cvss,
+        )
+    if kev_only:
+        rows = rows.filter(Vulnerability.is_kev.is_(True))
+
+    total = rows.count()
+    results = (
+        rows.order_by(
+            Vulnerability.is_kev.desc(),
+            Vulnerability.cvss_score.desc().nullslast(),
+            Vulnerability.osv_id,
+        )
+        .offset(offset)
+        .limit(limit)
+        .all()
+    )
+
+    kev_count = (
+        db.query(Finding)
+        .join(Vulnerability, Vulnerability.id == Finding.vulnerability_id)
+        .filter(Finding.scan_id == scan_id, Vulnerability.is_kev.is_(True))
+        .count()
+    )
+
+    state = vuln_match.vuln_state(scan)
+    return FindingList(
+        scan_id=scan_id,
+        total=total,
+        kev_count=kev_count,
+        entries=[
+            FindingEntry(
+                dependency_version_id=finding.dependency_version_id,
+                ecosystem=dependency.ecosystem,
+                package_name=dependency.package_name,
+                version=version.version,
+                is_direct=link.is_direct,
+                depth=link.depth,
+                osv_id=vulnerability.osv_id,
+                cve_id=vulnerability.cve_id,
+                summary=vulnerability.summary,
+                cvss_score=vulnerability.cvss_score,
+                epss_score=vulnerability.epss_score,
+                is_kev=vulnerability.is_kev,
+                published_at=vulnerability.published_at,
+            )
+            for finding, vulnerability, version, dependency, link in results
         ],
         warnings=list(state.get("warnings") or []),
     )
