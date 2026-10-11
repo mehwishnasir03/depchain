@@ -40,6 +40,12 @@ logger = logging.getLogger(__name__)
 
 OSV_SCANNER_MARKER = "osv-api"
 
+# Many advisories carry no scoreable CVSS v3 vector of their own. When one
+# record is an alias (GHSA/CVE/GO) of another, the sibling often does. Looking
+# those up costs extra OSV requests, so each run is capped and hitting the cap
+# is reported rather than silently dropping coverage.
+MAX_ALIAS_FETCHES_PER_RUN = 500
+
 # purl ecosystem -> OSV ecosystem. Every string here was verified live against
 # OSV's querybatch endpoint on 2026-10-09: an unknown value makes OSV return
 # HTTP 400 "invalid ecosystem", which fails the whole batch, so none is guessed.
@@ -101,6 +107,93 @@ def _extract_cve_id(osv_id: str, aliases: Any) -> str | None:
     return None
 
 
+def _aliases(record: dict) -> list[str]:
+    raw = record.get("aliases")
+    if not isinstance(raw, list):
+        return []
+    return [a.strip() for a in raw if isinstance(a, str) and a.strip()]
+
+
+def _text_label(record: dict) -> str | None:
+    """The advisory's own qualitative severity word, if it carries one."""
+    database_specific = record.get("database_specific")
+    if isinstance(database_specific, dict):
+        return cvss.normalize_label(database_specific.get("severity"))
+    return None
+
+
+def advisory_key(cve_id: str | None, osv_id: str) -> str:
+    """The identity an advisory is counted under: its CVE, else its OSV id."""
+    return cve_id or osv_id
+
+
+def depchain_metadata(source_json: Any) -> dict[str, Any]:
+    """Our derived severity/provenance block, or ``{}`` when absent.
+
+    Deliberately tolerant: older rows written before ``_depchain`` existed, or a
+    raw OSV document, must not break a read path.
+    """
+    if isinstance(source_json, dict):
+        info = source_json.get("_depchain")
+        if isinstance(info, dict):
+            return info
+    return {}
+
+
+def _resolve_severity(
+    osv_id: str,
+    record: dict,
+    lookup: "Callable[[str], dict | None]",
+) -> dict[str, Any]:
+    """Score and label for one record, falling back to its aliases.
+
+    The numeric score and the qualitative label are resolved independently and
+    never conflated: an alias can supply a score, a label, or both. ``_depchain``
+    records where each came from, so the value can be audited.
+    """
+    own = cvss.severity_from(record.get("severity"))
+    score = own.score
+    v3_vector = own.v3_vector
+    v4_vector = own.v4_vector
+    score_source = "record" if score is not None else None
+    label = _text_label(record)
+    label_source = "record" if label is not None else None
+
+    if score is None or label is None:
+        for alias in _aliases(record):
+            if alias == osv_id:
+                continue
+            other = lookup(alias)
+            if other is None:
+                continue
+            if score is None:
+                alias_sev = cvss.severity_from(other.get("severity"))
+                if v3_vector is None:
+                    v3_vector = alias_sev.v3_vector
+                if v4_vector is None:
+                    v4_vector = alias_sev.v4_vector
+                if alias_sev.score is not None:
+                    score = alias_sev.score
+                    score_source = f"alias:{alias}"
+            if label is None:
+                alias_label = _text_label(other)
+                if alias_label is not None:
+                    label = alias_label
+                    label_source = f"alias:{alias}"
+            if score is not None and label is not None:
+                break
+
+    return {
+        "cvss_score": score,
+        "cvss_score_source": score_source,
+        "cvss_v3_vector": v3_vector,
+        "cvss_v4_vector": v4_vector,
+        "severity_label": label,
+        "severity_label_source": label_source,
+    }
+
+
+
 @dataclass
 class VulnMatchResult:
     """Counts and provenance recorded in ``config_json['vuln']``."""
@@ -119,6 +212,15 @@ class VulnMatchResult:
     findings_removed: int = 0
     findings_with_cve: int = 0
     findings_kev: int = 0
+    # Distinct (dependency_version, advisory) pairs: a CVE reported under both a
+    # GHSA- and a GO- record is one advisory but two findings.
+    distinct_advisories: int = 0
+    # Severity coverage, kept explicit so the numbers can be reported honestly.
+    findings_scored: int = 0
+    findings_label_only: int = 0
+    findings_no_severity: int = 0
+    alias_fetches: int = 0
+    alias_fetch_cap_hit: bool = False
     warnings: list[str] = field(default_factory=list)
     provenance: dict = field(default_factory=dict)
 
@@ -138,6 +240,12 @@ class VulnMatchResult:
             "findings_removed": self.findings_removed,
             "findings_with_cve": self.findings_with_cve,
             "findings_kev": self.findings_kev,
+            "distinct_advisories": self.distinct_advisories,
+            "findings_scored": self.findings_scored,
+            "findings_label_only": self.findings_label_only,
+            "findings_no_severity": self.findings_no_severity,
+            "alias_fetches": self.alias_fetches,
+            "alias_fetch_cap_hit": self.alias_fetch_cap_hit,
             "warnings": list(self.warnings),
             "provenance": dict(self.provenance),
         }
@@ -355,6 +463,47 @@ def match_vulnerabilities(
                 continue
             records[osv_id] = record
 
+        # A record with no scoreable CVSS v3 vector of its own may still have a
+        # sibling advisory (GHSA/CVE/GO) that carries one. Those siblings are
+        # fetched here, cached within the run, and capped so a pathological
+        # advisory cannot turn one scan into thousands of requests.
+        alias_cache: dict[str, dict | None] = {}
+
+        def _lookup_alias(alias_id: str) -> dict | None:
+            if alias_id in records:
+                return records[alias_id]
+            if alias_id in alias_cache:
+                return alias_cache[alias_id]
+            if result.alias_fetches >= MAX_ALIAS_FETCHES_PER_RUN:
+                if not result.alias_fetch_cap_hit:
+                    result.alias_fetch_cap_hit = True
+                    result.warnings.append(
+                        "alias resolution stopped after "
+                        f"{MAX_ALIAS_FETCHES_PER_RUN} extra OSV fetches; some "
+                        "records are left with no score"
+                    )
+                alias_cache[alias_id] = None
+                return None
+            result.alias_fetches += 1
+            try:
+                alias_record = client.get_vulnerability(alias_id)
+            except OsvError as exc:
+                result.warnings.append(
+                    f"could not fetch OSV alias {alias_id}: {exc}"
+                )
+                alias_cache[alias_id] = None
+                return None
+            if alias_record.get("withdrawn"):
+                alias_cache[alias_id] = None
+                return None
+            alias_cache[alias_id] = alias_record
+            return alias_record
+
+        severity_info = {
+            osv_id: _resolve_severity(osv_id, record, _lookup_alias)
+            for osv_id, record in records.items()
+        }
+
         # Enrich before touching the database, so the network work happens
         # outside any open write transaction. enrich_all never raises.
         cve_ids = {
@@ -374,7 +523,14 @@ def match_vulnerabilities(
 
         try:
             _persist(
-                db, scan, result, queried, osv_ids_per_target, records, enrichment
+                db,
+                scan,
+                result,
+                queried,
+                osv_ids_per_target,
+                records,
+                enrichment,
+                severity_info,
             )
         except Exception as exc:  # noqa: BLE001
             db.rollback()
@@ -425,6 +581,7 @@ def _persist(
     osv_ids_per_target: list[list[str]],
     records: dict[str, dict],
     enrichment: enrich.EnrichmentResult,
+    severity_info: dict[str, dict[str, Any]],
 ) -> None:
     """Upsert vulnerabilities and reconcile this scan's findings."""
     osv_id_to_vuln: dict[str, Vulnerability] = {
@@ -435,12 +592,17 @@ def _persist(
     } if records else {}
 
     for osv_id, record in records.items():
+        info = severity_info.get(osv_id) or {}
         cve_id = _extract_cve_id(osv_id, record.get("aliases"))
-        score = cvss.score_from_severity(record.get("severity"))[0]
+        score = info.get("cvss_score")
         summary = record.get("summary")
         published_at = _parse_datetime(record.get("published"))
 
         vuln = osv_id_to_vuln.get(osv_id)
+        # ``_depchain`` is rebuilt from scratch on every run, so it can never
+        # nest or accumulate stale provenance; the raw OSV fields are copied
+        # verbatim around it.
+        source_json = {**record, "_depchain": dict(info)}
         if vuln is None:
             vuln = Vulnerability(
                 osv_id=osv_id,
@@ -448,7 +610,7 @@ def _persist(
                 summary=summary,
                 cvss_score=score,
                 published_at=published_at,
-                source_json=record,
+                source_json=source_json,
                 is_kev=False,
             )
             db.add(vuln)
@@ -460,7 +622,7 @@ def _persist(
             vuln.summary = summary
             vuln.cvss_score = score
             vuln.published_at = published_at
-            vuln.source_json = record
+            vuln.source_json = source_json
 
     db.flush()  # assign ids to newly added vulnerabilities
 
@@ -519,4 +681,25 @@ def _persist(
     )
     result.findings_kev = sum(
         1 for _dv_id, vuln_id in wanted if vuln_by_pk[vuln_id].is_kev
+    )
+    result.distinct_advisories = len(
+        {
+            (
+                dv_id,
+                advisory_key(vuln_by_pk[vuln_id].cve_id, vuln_by_pk[vuln_id].osv_id),
+            )
+            for dv_id, vuln_id in wanted
+        }
+    )
+    result.findings_scored = sum(
+        1 for _dv_id, vuln_id in wanted if vuln_by_pk[vuln_id].cvss_score is not None
+    )
+    result.findings_label_only = sum(
+        1
+        for _dv_id, vuln_id in wanted
+        if vuln_by_pk[vuln_id].cvss_score is None
+        and depchain_metadata(vuln_by_pk[vuln_id].source_json).get("severity_label")
+    )
+    result.findings_no_severity = (
+        result.findings_total - result.findings_scored - result.findings_label_only
     )

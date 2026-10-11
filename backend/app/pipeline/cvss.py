@@ -10,14 +10,21 @@ identical in v3.0 and v3.1, so one parser covers both.
 
 CVSS v4 vectors exist too. v4 uses a completely different (and much larger)
 scoring model; rather than guess a number we return ``None`` for v4 and keep the
-raw vector in ``source_json``. Callers must treat a ``None`` score as "not
+raw vector so callers can store it. Callers must treat a ``None`` score as "not
 computed", never as "zero".
+
+Advisories also carry a plain-text severity label (``database_specific.severity``
+on GHSA records, usually "MODERATE" rather than "MEDIUM"). That label is a
+separate signal from a scored vector and is deliberately never turned into a
+number here: :func:`normalize_label` returns a canonical label, while
+:func:`severity_from` returns the numeric score and the vectors independently.
 
 Reference: FIRST CVSS v3.1 specification, section 7.1 (base metrics) and
 section 7.4 (roundup).
 """
 
 import math
+from dataclasses import dataclass
 
 # Metric weights, verbatim from the CVSS v3.1 specification.
 _AV = {"N": 0.85, "A": 0.62, "L": 0.55, "P": 0.2}
@@ -125,19 +132,72 @@ def score_from_severity(severity: object) -> tuple[float | None, str | None]:
     scored; ``vector`` is the first CVSS v3 vector seen, kept so the raw input
     survives even when it is a v4 vector we do not score.
     """
-    if not isinstance(severity, list):
-        return None, None
+    info = severity_from(severity)
+    return info.score, info.v3_vector
 
-    vector: str | None = None
+
+# Not every advisory uses the CVSS wording: GitHub Security Advisories say
+# "MODERATE" where the CVSS qualitative scale says "MEDIUM". Both spellings map
+# to one canonical label so the value is stable across sources.
+_LABELS = {
+    "none": "NONE",
+    "low": "LOW",
+    "moderate": "MEDIUM",
+    "medium": "MEDIUM",
+    "high": "HIGH",
+    "critical": "CRITICAL",
+}
+
+
+@dataclass(frozen=True)
+class Severity:
+    """The separate signals carried by an OSV ``severity`` field.
+
+    ``score`` is a numeric CVSS v3 base score or ``None`` (never fabricated).
+    ``v3_vector``/``v4_vector`` keep the raw vectors; a v4 vector is stored but
+    never scored. The three fields are independent: a record can have a v4
+    vector with no score, or a v3 vector whose score we could not compute.
+    """
+
+    score: float | None = None
+    v3_vector: str | None = None
+    v4_vector: str | None = None
+
+
+def severity_from(severity: object) -> Severity:
+    """Read the score and both vectors out of an OSV ``severity`` field."""
+    if not isinstance(severity, list):
+        return Severity()
+
+    score: float | None = None
+    v3: str | None = None
+    v4: str | None = None
     for entry in severity:
         if not isinstance(entry, dict):
             continue
         raw = entry.get("score")
         if not isinstance(raw, str) or not raw.strip():
             continue
-        if vector is None and raw.strip().upper().startswith("CVSS:3"):
-            vector = raw.strip()
-        score = base_score(raw)
-        if score is not None:
-            return score, vector or raw.strip()
-    return None, vector
+        vector = raw.strip()
+        upper = vector.upper()
+        if upper.startswith("CVSS:4") and v4 is None:
+            v4 = vector
+        elif upper.startswith("CVSS:3") and v3 is None:
+            v3 = vector
+        if score is None:
+            value = base_score(vector)
+            if value is not None:
+                score = value
+    return Severity(score=score, v3_vector=v3, v4_vector=v4)
+
+
+def normalize_label(value: object) -> str | None:
+    """Canonical qualitative label (``LOW``/``MEDIUM``/``HIGH``/``CRITICAL``).
+
+    Returns ``None`` for anything that is not a recognised severity word, so a
+    caller never treats an arbitrary string as a severity.
+    """
+    if not isinstance(value, str):
+        return None
+    return _LABELS.get(value.strip().lower())
+

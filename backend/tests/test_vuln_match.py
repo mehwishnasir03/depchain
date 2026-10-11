@@ -135,6 +135,7 @@ def _record(
     severity=None,
     published="2023-06-01T00:00:00Z",
     withdrawn=None,
+    database_specific=None,
 ):
     record = {
         "id": osv_id,
@@ -152,6 +153,8 @@ def _record(
     }
     if withdrawn is not None:
         record["withdrawn"] = withdrawn
+    if database_specific is not None:
+        record["database_specific"] = database_specific
     return record
 
 
@@ -721,3 +724,219 @@ def test_osv_retries_on_rate_limit_then_succeeds(make_scan):
 
     assert result.findings_total == 1
     assert fake.query_calls == 2
+
+
+# --- severity: label vs score, and alias fallback -------------------------
+
+
+def _depchain(osv_id):
+    row = _vuln_row(osv_id)
+    assert row is not None, f"{osv_id} was not stored"
+    return vuln_match.depchain_metadata(row.source_json)
+
+
+def test_severity_label_is_normalized_but_never_turned_into_a_score(make_scan):
+    """Live, a majority of findings had no score at all. The plain-text label
+    ("MODERATE" on GHSA) is a separate signal: it must be recorded canonically
+    and must never be fabricated into a number."""
+    scan_id = make_scan([("golang", "example.com/labelled", "v1.0.0")])
+    fake = FakeServices(
+        vulns_by_package={("Go", "example.com/labelled", "v1.0.0"): ["GHSA-labelled"]},
+        records={
+            "GHSA-labelled": _record(
+                "GHSA-labelled",
+                severity=[],
+                aliases=[],
+                database_specific={"severity": "MODERATE"},
+            )
+        },
+    )
+
+    result = _run(scan_id, fake)
+
+    info = _depchain("GHSA-labelled")
+    assert info["severity_label"] == "MEDIUM"
+    assert info["severity_label_source"] == "record"
+    assert info["cvss_score"] is None
+    assert info["cvss_score_source"] is None
+    assert result.findings_scored == 0
+    assert result.findings_label_only == 1
+    assert result.findings_no_severity == 0
+
+
+def test_score_and_label_are_taken_from_an_alias_when_the_record_has_none(make_scan):
+    """A GO record often has no vector of its own; its CVE sibling does. Both
+    the score and the label are resolved from the alias, and the source of each
+    is recorded so the value can be audited."""
+    scan_id = make_scan([("golang", "example.com/aliased", "v1.0.0")])
+    fake = FakeServices(
+        vulns_by_package={("Go", "example.com/aliased", "v1.0.0"): ["GO-2026-6163"]},
+        records={
+            "GO-2026-6163": _record(
+                "GO-2026-6163", severity=[], aliases=["CVE-2026-54909"]
+            ),
+            "CVE-2026-54909": _record(
+                "CVE-2026-54909",
+                aliases=["GO-2026-6163"],
+                database_specific={"severity": "HIGH"},
+            ),
+        },
+    )
+
+    result = _run(scan_id, fake)
+
+    info = _depchain("GO-2026-6163")
+    assert info["cvss_score"] == pytest.approx(9.8)
+    assert info["cvss_score_source"] == "alias:CVE-2026-54909"
+    assert info["severity_label"] == "HIGH"
+    assert info["severity_label_source"] == "alias:CVE-2026-54909"
+    assert info["cvss_v3_vector"].startswith("CVSS:3.1/")
+    assert result.alias_fetches == 1
+    assert result.findings_scored == 1
+
+
+def test_a_v4_vector_is_kept_but_deliberately_not_scored(make_scan):
+    """v4 uses a different scoring model. Its vector is preserved, but no number
+    is invented for it."""
+    v4 = "CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:N/VC:H/VI:H/VA:H/SC:N/SI:N/SA:N"
+    scan_id = make_scan([("golang", "example.com/v4", "v1.0.0")])
+    fake = FakeServices(
+        vulns_by_package={("Go", "example.com/v4", "v1.0.0"): ["GHSA-v4"]},
+        records={
+            "GHSA-v4": _record(
+                "GHSA-v4",
+                severity=[{"type": "CVSS_V4", "score": v4}],
+                aliases=[],
+            )
+        },
+    )
+
+    _run(scan_id, fake)
+
+    info = _depchain("GHSA-v4")
+    assert info["cvss_score"] is None
+    assert info["cvss_v3_vector"] is None
+    assert info["cvss_v4_vector"] == v4
+
+
+def test_alias_lookups_are_capped_and_the_cap_is_reported(make_scan, monkeypatch):
+    """A pathological advisory must not turn one scan into thousands of OSV
+    requests, and hitting the cap has to be visible rather than silent."""
+    monkeypatch.setattr(vuln_match, "MAX_ALIAS_FETCHES_PER_RUN", 1)
+    scan_id = make_scan([("golang", "example.com/capped", "v1.0.0")])
+    fake = FakeServices(
+        vulns_by_package={
+            ("Go", "example.com/capped", "v1.0.0"): ["GHSA-a", "GHSA-b"]
+        },
+        records={
+            "GHSA-a": _record("GHSA-a", severity=[], aliases=["CVE-2020-000a"]),
+            "GHSA-b": _record("GHSA-b", severity=[], aliases=["CVE-2020-000b"]),
+            "CVE-2020-000a": _record("CVE-2020-000a"),
+            "CVE-2020-000b": _record("CVE-2020-000b"),
+        },
+    )
+
+    result = _run(scan_id, fake)
+
+    assert result.alias_fetches == 1
+    assert result.alias_fetch_cap_hit is True
+    assert any("alias resolution stopped" in w for w in result.warnings)
+    # The one alias served was still used.
+    assert _depchain("GHSA-a")["cvss_score"] is not None
+
+
+# --- advisory identity and deduplication ----------------------------------
+
+
+def test_advisory_key_prefers_the_cve():
+    assert vuln_match.advisory_key("CVE-2026-54909", "GHSA-34rh-wp3j-6cxc") == (
+        "CVE-2026-54909"
+    )
+    # Without a CVE the OSV id is the identity, so GO-only records still count.
+    assert vuln_match.advisory_key(None, "GO-2026-6163") == "GO-2026-6163"
+
+
+def test_one_cve_reported_twice_is_two_findings_one_advisory(make_scan):
+    """The exact shape that inflated the live count: one CVE published as both a
+    GHSA- and a GO- record on the same dependency version."""
+    scan_id = make_scan([("golang", "example.com/dup", "v1.0.0")])
+    fake = FakeServices(
+        vulns_by_package={
+            ("Go", "example.com/dup", "v1.0.0"): ["GHSA-34rh-wp3j-6cxc", "GO-2026-6163"]
+        },
+        records={
+            "GHSA-34rh-wp3j-6cxc": _record(
+                "GHSA-34rh-wp3j-6cxc", aliases=["CVE-2026-54909"]
+            ),
+            "GO-2026-6163": _record(
+                "GO-2026-6163", severity=[], aliases=["CVE-2026-54909"]
+            ),
+        },
+    )
+
+    result = _run(scan_id, fake)
+
+    assert result.findings_total == 2
+    assert result.findings_with_cve == 2
+    assert result.distinct_advisories == 1
+    assert _state(scan_id)["distinct_advisories"] == 1
+
+
+def test_depchain_metadata_is_rebuilt_not_nested_on_re_run(make_scan):
+    """``_depchain`` is overwritten each run, so re-runs never accumulate a
+    nested copy or stale provenance, and the raw OSV fields stay at top level."""
+    scan_id = make_scan([("golang", "example.com/rebuild", "v1.0.0")])
+    fake = FakeServices(
+        vulns_by_package={("Go", "example.com/rerun", "v1.0.0"): ["GO-2021-0001"]},
+        records={"GO-2021-0001": _record("GO-2021-0001")},
+    )
+    scan_id = make_scan([("golang", "example.com/rerun", "v1.0.0")])
+
+    _run(scan_id, fake)
+    _run(scan_id, fake)
+
+    row = _vuln_row("GO-2021-0001")
+    assert row.source_json["id"] == "GO-2021-0001"  # raw OSV fields untouched
+    info = row.source_json["_depchain"]
+    assert "_depchain" not in info  # never nested
+    assert info["cvss_score"] == pytest.approx(9.8)
+
+
+# --- findings API: new fields and dedupe ----------------------------------
+
+
+def test_findings_api_reports_advisory_identity_and_dedupes(make_scan, client):
+    scan_id = make_scan([("golang", "example.com/api", "v1.0.0")])
+    fake = FakeServices(
+        vulns_by_package={
+            ("Go", "example.com/api", "v1.0.0"): ["GHSA-34rh-wp3j-6cxc", "GO-2026-6163"]
+        },
+        records={
+            "GHSA-34rh-wp3j-6cxc": _record(
+                "GHSA-34rh-wp3j-6cxc", aliases=["CVE-2026-54909"]
+            ),
+            # The GO record has no score, so dedupe must keep the GHSA entry.
+            "GO-2026-6163": _record(
+                "GO-2026-6163", severity=[], aliases=["CVE-2026-54909"]
+            ),
+        },
+    )
+    _run(scan_id, fake)
+
+    raw = client.get(f"/scans/{scan_id}/findings").json()
+    assert raw["total"] == 2
+    assert raw["distinct_advisories"] == 1
+    assert raw["kev_count"] == 0
+    keys = {entry["advisory_key"] for entry in raw["entries"]}
+    assert keys == {"CVE-2026-54909"}
+    scored = [e for e in raw["entries"] if e["osv_id"] == "GHSA-34rh-wp3j-6cxc"][0]
+    assert scored["cvss_score_source"] == "record"
+
+    deduped = client.get(
+        f"/scans/{scan_id}/findings", params={"dedupe": True}
+    ).json()
+    assert deduped["total"] == 2  # total still counts the real findings
+    assert deduped["distinct_advisories"] == 1
+    assert len(deduped["entries"]) == 1
+    # The scored sibling was preferred over the unscored GO record.
+    assert deduped["entries"][0]["osv_id"] == "GHSA-34rh-wp3j-6cxc"

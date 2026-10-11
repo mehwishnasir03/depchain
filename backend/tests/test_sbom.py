@@ -22,7 +22,7 @@ from app.db.models import (
     Scan,
 )
 from app.db.session import SessionLocal
-from app.pipeline import fetch, parse_sbom, sbom as sbom_pipeline
+from app.pipeline import fetch, go_graph, parse_sbom, sbom as sbom_pipeline
 
 
 # --- CycloneDX fixture helpers -------------------------------------------
@@ -676,6 +676,24 @@ def _generate(scan_id, container=None, volume_exists=True):
 
 def _state(scan):
     return (scan.config_json or {}).get("sbom") or {}
+
+
+def test_go_graph_failure_is_stored_as_a_warning(scan_row, monkeypatch):
+    """Regression: when a Go project's module graph cannot be resolved, the
+    reason used to be dropped here, leaving a scan full of depth=-1 rows with
+    no explanation anywhere in ``config_json['sbom']['warnings']``."""
+    payload = json.dumps(CHAIN_DOC).encode()
+    container = FakeContainer(exit_code=0, stdout=payload)
+
+    def explode(*args, **kwargs):
+        raise go_graph.GoGraphError("go.mod declares no module path")
+
+    monkeypatch.setattr(go_graph, "resolve_go_graph", explode)
+    _, _, _, scan = _generate(scan_row, container=container)
+
+    warnings = _state(scan)["warnings"]
+    assert any("Go module graph unavailable" in w for w in warnings)
+    assert any("go.mod declares no module path" in w for w in warnings)
 
 
 def test_successful_run_stores_sbom_with_hash_and_parses(scan_row):

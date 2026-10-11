@@ -101,3 +101,46 @@ def test_score_from_severity_tolerates_junk(bad):
     score, vector = cvss.score_from_severity(bad)
     assert score is None
     assert vector is None
+
+
+# --- the qualitative label: a separate signal -----------------------------
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        (None, None),
+        ("", None),
+        (5, None),
+        ("nonsense", None),
+        ("none", "NONE"),
+        ("LOW", "LOW"),
+        ("moderate", "MEDIUM"),  # GitHub's spelling maps to the CVSS word
+        ("  High  ", "HIGH"),
+        ("critical", "CRITICAL"),
+    ],
+)
+def test_normalize_label_canonicalises_spellings(value, expected):
+    assert cvss.normalize_label(value) == expected
+
+
+def test_severity_from_keeps_both_vectors_independently():
+    """A record can carry a v4 vector and a v3 vector at once. The v3 is scored,
+    the v4 is preserved, and neither is derived from the other."""
+    v4 = "CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:N/VC:H/VI:H/VA:H/SC:N/SI:N/SA:N"
+    severity = [
+        {"type": "CVSS_V4", "score": v4},
+        {"type": "CVSS_V3", "score": "CVSS:3.1/AV:L/AC:L/PR:L/UI:N/S:U/C:H/I:H/A:H"},
+    ]
+    info = cvss.severity_from(severity)
+    assert info.score == pytest.approx(7.8)
+    assert info.v3_vector.startswith("CVSS:3.1/")
+    assert info.v4_vector == v4
+
+
+def test_severity_from_a_v4_only_record_has_no_score():
+    v4 = "CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:N/VC:H/VI:H/VA:H/SC:N/SI:N/SA:N"
+    info = cvss.severity_from([{"type": "CVSS_V4", "score": v4}])
+    assert info.score is None
+    assert info.v3_vector is None
+    assert info.v4_vector == v4

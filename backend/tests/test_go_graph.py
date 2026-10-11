@@ -251,23 +251,23 @@ def test_split_container_output_sections():
     """Regression: the first marker sits at offset 0, so a chained-partition
     implementation silently produced an empty go.mod and every live run failed
     with "go.mod declares no module path"."""
-    gomod, graph, listing = go_graph._split_container_output(
+    metadata = go_graph._split_container_output(
         _container_output(graph="github.com/root github.com/a@v1.0.0", listing="{}")
     )
 
-    assert "module github.com/ethereum/go-ethereum" in gomod
-    assert "github.com/ethereum/go-ethereum go 1.25.0" not in gomod
-    assert graph.strip() == "github.com/root github.com/a@v1.0.0"
-    assert listing.strip() == "{}"
+    assert "module github.com/ethereum/go-ethereum" in metadata.gomod
+    assert "github.com/ethereum/go-ethereum go 1.25.0" not in metadata.gomod
+    assert metadata.graph == "github.com/root github.com/a@v1.0.0"
+    assert metadata.listing == "{}"
 
 
 def test_split_container_output_handles_an_empty_section():
-    gomod, graph, listing = go_graph._split_container_output(
+    metadata = go_graph._split_container_output(
         _container_output(gomod="module x/y\n", graph="", listing="")
     )
-    assert gomod == "module x/y"
-    assert graph == ""
-    assert listing == ""
+    assert metadata.gomod == "module x/y"
+    assert metadata.graph == ""
+    assert metadata.listing == ""
 
 
 def test_split_container_output_rejects_missing_markers():
@@ -340,12 +340,14 @@ GO_LIST_FOR_SBOM = _stream(
 
 
 class FakeContainer:
-    def __init__(self, exit_code=0, stdout=b"", block_for=0.0):
+    def __init__(self, exit_code=0, stdout=b"", stderr=b"", block_for=0.0):
         self.exit_code = exit_code
         self.stdout = stdout
+        self.stderr = stderr
         self._block_for = block_for
         self.wait_timeout = None
         self.killed = False
+        self.log_calls = []
 
     def wait(self, timeout=None):
         self.wait_timeout = timeout
@@ -356,7 +358,17 @@ class FakeContainer:
         return {"StatusCode": self.exit_code}
 
     def logs(self, stdout=True, stderr=False, tail=None):
-        return self.stdout
+        self.log_calls.append({"stdout": stdout, "stderr": stderr})
+        if stdout and stderr:
+            # The Docker SDK can interleave the two streams; putting stderr's
+            # "go: downloading ..." ahead of stdout is exactly what corrupted
+            # the JSON stream live.
+            return self.stderr + self.stdout
+        if stdout:
+            return self.stdout
+        if stderr:
+            return self.stderr
+        return b""
 
     def kill(self):
         self.killed = True
@@ -618,9 +630,11 @@ def test_resolution_creates_no_new_dependency_rows(scan_with_rows):
     assert "github.com/not-in-sbom" not in names
 
 
-def test_nonzero_exit_is_a_warning_not_a_failure(scan_with_rows):
+def test_nonzero_exit_reports_go_stderr(scan_with_rows):
     db = SessionLocal()
-    fake = FakeDocker(FakeContainer(exit_code=2, stdout=b"go: cannot find main module"))
+    fake = FakeDocker(
+        FakeContainer(exit_code=2, stderr=b"go: cannot find main module")
+    )
     try:
         with pytest.raises(GoGraphError) as excinfo:
             go_graph.resolve_go_graph(
@@ -629,10 +643,67 @@ def test_nonzero_exit_is_a_warning_not_a_failure(scan_with_rows):
     finally:
         db.close()
 
-    assert "exited with code 2" in str(excinfo.value)
+    message = str(excinfo.value)
+    assert "exited with code 2" in message
+    # go's own explanation now reaches the operator, read from stderr alone.
+    assert "go: cannot find main module" in message
     # Whatever was already stored is left as it was, not half-written.
     rows = _rows(scan_with_rows)
     assert rows[("github.com/direct", "v2.0.0")] == (False, go_graph.DEPTH_UNKNOWN)
+
+
+def test_cold_cache_download_lines_are_read_from_stderr_not_the_json(scan_with_rows):
+    """Regression for the live scan-7 failure. With a cold module cache
+    ``go list`` writes "go: downloading ..." to stderr before its first JSON
+    object. Reading stdout and stderr together put that line right after the
+    list marker, so the stream no longer started with '{' and parsing died with
+    "Expecting value: line 1 column 1 (char 0)". The three sections must come
+    from stdout alone; stderr is read separately."""
+    stderr = b"go: downloading github.com/urfave/cli/v2 v2.10.2\ngo: downloading golang.org/x/crypto v0.55.0\n"
+    container = FakeContainer(
+        stdout=_container_output(
+            gomod=GO_MOD_FOR_SBOM,
+            graph=GO_GRAPH_FOR_SBOM,
+            listing=GO_LIST_FOR_SBOM,
+        ),
+        stderr=stderr,
+    )
+    fake = FakeDocker(container)
+    db = SessionLocal()
+    try:
+        result = go_graph.resolve_go_graph(
+            db, scan_with_rows, docker_client=fake, volume="depchain-scan-1"
+        )
+    finally:
+        db.close()
+
+    rows = _rows(scan_with_rows)
+    assert rows[("github.com/direct", "v2.0.0")] == (True, 1)
+    assert result.matched == 5
+    assert result.max_depth == 2
+    # Every log read asked for exactly one stream, never stdout+stderr merged.
+    assert container.log_calls, "the container was never read"
+    assert all(
+        not (call["stdout"] and call["stderr"]) for call in container.log_calls
+    )
+
+
+def test_merged_download_line_would_break_the_json_stream():
+    """The other half of the regression: prove the bytes a merged read produced
+    actually cannot be parsed, so the fix above is not incidental."""
+    merged_listing = (
+        "go: downloading github.com/urfave/cli/v2 v2.10.2\n" + GO_LIST_FOR_SBOM
+    )
+    metadata = go_graph._split_container_output(
+        _container_output(
+            gomod=GO_MOD_FOR_SBOM,
+            graph=GO_GRAPH_FOR_SBOM,
+            listing=merged_listing,
+        )
+    )
+    assert metadata.listing.startswith("go: downloading")
+    with pytest.raises(GoGraphError, match="Expecting value: line 1 column 1"):
+        go_graph.parse_go_list(metadata.listing)
 
 
 def test_missing_markers_are_reported_clearly(scan_with_rows):

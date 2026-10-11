@@ -49,7 +49,6 @@ from app.pipeline.fetch import (
     _ensure_image,
     _remove_stale_container,
     _stop_container,
-    _tail_logs,
     _wait_for_exit,
 )
 
@@ -97,6 +96,9 @@ LIST_MARKER = "===GOLIST==="
 # guards against a runaway.
 MAX_GO_OUTPUT_BYTES = 128 * 1024 * 1024
 
+# How much of a container stream to keep in an error message.
+LOG_TAIL_CHARS = 2000
+
 # Only Go module dependencies carry depth.
 GO_ECOSYSTEM = "golang"
 
@@ -109,6 +111,52 @@ _MODULE_LINE = re.compile(r"^(\S+)\s+(v\S+)(.*)$")
 
 class GoGraphError(Exception):
     """The Go dependency graph could not be produced or understood."""
+
+
+@dataclass
+class GoMetadata:
+    """The three documents ``read_go_metadata`` prints, plus go's stderr tail.
+
+    The three sections come from **stdout only**. On a cold module cache
+    ``go list`` emits "go: downloading ..." on stderr before its first JSON
+    object; reading stdout and stderr together mixes those lines into the JSON
+    stream, which is exactly the live "could not parse go list output: Expecting
+    value: line 1 column 1 (char 0)" failure. stderr is kept separately and only
+    ever surfaces inside an error message.
+    """
+
+    gomod: str
+    graph: str
+    listing: str
+    stderr_tail: str = ""
+
+    def stderr_suffix(self) -> str:
+        if not self.stderr_tail:
+            return ""
+        return f"\n--- go stderr (tail) ---\n{self.stderr_tail}"
+
+
+@dataclass
+class GoMetadata:
+    """The three go.mod/graph/list documents plus go's stderr tail.
+
+    stdout and stderr are kept apart on purpose. The three sections must be read
+    from stdout alone: with a cold module cache ``go list`` writes
+    ``go: downloading ...`` progress to stderr, and reading both streams
+    concatenates that text into the JSON stream, so the first object after the
+    list marker is a download line and parsing fails at character 0. The stderr
+    tail is retained only for error messages.
+    """
+
+    gomod: str = ""
+    graph: str = ""
+    listing: str = ""
+    stderr_tail: str = ""
+
+    def stderr_suffix(self) -> str:
+        if not self.stderr_tail:
+            return ""
+        return f"\n--- go stderr (tail) ---\n{self.stderr_tail}"
 
 
 @dataclass
@@ -307,12 +355,17 @@ def _node(ref: str) -> tuple[str, str | None] | None:
     return (ref, None)
 
 
-def _split_container_output(stdout: bytes) -> tuple[str, str, str]:
+def _split_container_output(stdout: bytes) -> GoMetadata:
     """Split container stdout into the go.mod, module graph and import graph.
 
     Located by index rather than by chained ``partition`` calls: the three
     markers have to be ordered, and an earlier version of this silently
     returned an empty go.mod because the first marker sits at offset 0.
+
+    Input must be **stdout only**. If stderr was merged in, a "go: downloading
+    ..." line can sit between the list marker and the first JSON object, which
+    is what raised "Expecting value: line 1 column 1" when the caller read both
+    streams together.
     """
     text = stdout.decode("utf-8", errors="replace")
     try:
@@ -329,7 +382,33 @@ def _split_container_output(stdout: bytes) -> tuple[str, str, str]:
     gomod = text[gomod_at + len(GOMOD_MARKER) : graph_at]
     graph = text[graph_at + len(GRAPH_MARKER) : list_at]
     listing = text[list_at + len(LIST_MARKER) :]
-    return gomod.strip(), graph.strip(), listing.strip()
+    return GoMetadata(gomod.strip(), graph.strip(), listing.strip())
+
+
+def _stream_tail(
+    container: Any, *, stdout: bool, stderr: bool, limit: int = LOG_TAIL_CHARS
+) -> str:
+    """One container stream, decoded and truncated for an error message."""
+    try:
+        raw = container.logs(stdout=stdout, stderr=stderr)
+    except Exception as exc:  # noqa: BLE001 - diagnostics must never mask the cause
+        return f"<could not read container logs: {exc}>"
+    if isinstance(raw, bytes):
+        text = raw.decode("utf-8", errors="replace")
+    else:
+        text = str(raw)
+    text = text.strip()
+    if len(text) > limit:
+        text = "...[truncated]...\n" + text[-limit:]
+    return text
+
+
+def _stderr_suffix(container: Any) -> str:
+    """Format go's stderr tail for appending to an error message."""
+    tail = _stream_tail(container, stdout=False, stderr=True)
+    if not tail:
+        return ""
+    return f"\n--- go stderr (tail) ---\n{tail}"
 
 
 # --- container ------------------------------------------------------------
@@ -398,12 +477,18 @@ def read_go_metadata(
     docker_client: Any,
     volume: str,
     workdir: str = f"{SOURCE_MOUNT_PATH}/{REPO_SUBDIR}",
-) -> tuple[str, str, str]:
+) -> GoMetadata:
     """Run the Go toolchain over the source volume and return its three outputs.
 
     ``go list`` runs first so the modules are downloaded before the module graph
     is read from the same warm cache. All three documents share one container so
     the expensive download is paid exactly once.
+
+    Only stdout is parsed. ``go list`` writes "go: downloading ..." progress to
+    stderr while it warms the module cache, and reading both streams mixes those
+    lines into the JSON, the exact "could not parse go list output: Expecting
+    value: line 1 column 1" failure seen live on a cold cache. stderr is read
+    separately and only ever surfaces inside an error message.
     """
     _ensure_image(docker_client, GO_GRAPH_IMAGE)
     _ensure_cache_volume(docker_client)
@@ -477,16 +562,24 @@ def read_go_metadata(
     try:
         if exit_code != 0:
             raise GoGraphError(
-                f"the Go toolchain exited with code {exit_code} ({detail}). "
-                f"Last output:\n{_tail_logs(container)}"
+                f"the Go toolchain exited with code {exit_code} ({detail})"
+                f"{_stderr_suffix(container)}"
             )
-        logs = container.logs(stdout=True, stderr=True)
-        if len(logs) > MAX_GO_OUTPUT_BYTES:
+        # stdout and stderr are read as separate streams so stderr never lands
+        # in the middle of the JSON we parse.
+        stdout_logs = container.logs(stdout=True, stderr=False)
+        stderr_tail = _stream_tail(container, stdout=False, stderr=True)
+        if len(stdout_logs) > MAX_GO_OUTPUT_BYTES:
             raise GoGraphError(
-                f"go list produced {len(logs)} bytes, above the "
+                f"go list produced {len(stdout_logs)} bytes, above the "
                 f"{MAX_GO_OUTPUT_BYTES} byte sanity limit"
             )
-        return _split_container_output(logs)
+        try:
+            metadata = _split_container_output(stdout_logs)
+        except GoGraphError as exc:
+            raise GoGraphError(f"{exc}{_stderr_suffix(container)}") from exc
+        metadata.stderr_tail = stderr_tail
+        return metadata
     finally:
         _remove_stale_container(docker_client, name)
 
@@ -513,7 +606,12 @@ def resolve_go_graph(
     if docker_client is None:
         docker_client = _docker_client()
 
-    gomod_text, graph_text, list_text = read_go_metadata(docker_client, volume)
+    metadata = read_go_metadata(docker_client, volume)
+    gomod_text, graph_text, list_text = (
+        metadata.gomod,
+        metadata.graph,
+        metadata.listing,
+    )
 
     main_module = main_module_name(gomod_text)
     if not main_module:

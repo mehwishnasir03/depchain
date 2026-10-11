@@ -272,6 +272,14 @@ def list_findings(
     kev_only: bool = Query(
         default=False, description="Only findings on the CISA KEV catalog"
     ),
+    dedupe: bool = Query(
+        default=False,
+        description=(
+            "Return one entry per (dependency version, advisory). A CVE reported "
+            "as both a GHSA- and a GO- record otherwise appears twice; the entry "
+            "with a numeric score is preferred."
+        ),
+    ),
     limit: int = Query(default=200, ge=1, le=5000),
     offset: int = Query(default=0, ge=0),
 ) -> FindingList:
@@ -301,47 +309,78 @@ def list_findings(
     if kev_only:
         rows = rows.filter(Vulnerability.is_kev.is_(True))
 
-    total = rows.count()
-    results = (
+    # A scan has at most a few hundred findings, and both the distinct-advisory
+    # count and dedupe need every filtered row, so fetch them once and paginate
+    # in memory. The order (KEV first, then score descending, unscored last) is
+    # also the preference order dedupe relies on.
+    ordered = (
         rows.order_by(
             Vulnerability.is_kev.desc(),
             Vulnerability.cvss_score.desc().nullslast(),
             Vulnerability.osv_id,
         )
-        .offset(offset)
-        .limit(limit)
         .all()
     )
 
-    kev_count = (
-        db.query(Finding)
-        .join(Vulnerability, Vulnerability.id == Finding.vulnerability_id)
-        .filter(Finding.scan_id == scan_id, Vulnerability.is_kev.is_(True))
-        .count()
+    entries = [
+        _finding_entry(finding, vulnerability, version, dependency, link)
+        for finding, vulnerability, version, dependency, link in ordered
+    ]
+    distinct_advisories = len(
+        {(entry.dependency_version_id, entry.advisory_key) for entry in entries}
     )
+    selected = _dedupe_entries(entries) if dedupe else entries
 
-    state = vuln_match.vuln_state(scan)
     return FindingList(
         scan_id=scan_id,
-        total=total,
-        kev_count=kev_count,
-        entries=[
-            FindingEntry(
-                dependency_version_id=finding.dependency_version_id,
-                ecosystem=dependency.ecosystem,
-                package_name=dependency.package_name,
-                version=version.version,
-                is_direct=link.is_direct,
-                depth=link.depth,
-                osv_id=vulnerability.osv_id,
-                cve_id=vulnerability.cve_id,
-                summary=vulnerability.summary,
-                cvss_score=vulnerability.cvss_score,
-                epss_score=vulnerability.epss_score,
-                is_kev=vulnerability.is_kev,
-                published_at=vulnerability.published_at,
-            )
-            for finding, vulnerability, version, dependency, link in results
-        ],
-        warnings=list(state.get("warnings") or []),
+        total=len(entries),
+        distinct_advisories=distinct_advisories,
+        kev_count=sum(1 for entry in selected if entry.is_kev),
+        entries=selected[offset : offset + limit],
+        warnings=list(vuln_match.vuln_state(scan).get("warnings") or []),
     )
+
+
+def _finding_entry(
+    finding: Finding,
+    vulnerability: Vulnerability,
+    version: DependencyVersion,
+    dependency: Dependency,
+    link: ReleaseDependency,
+) -> FindingEntry:
+    metadata = vuln_match.depchain_metadata(vulnerability.source_json)
+    return FindingEntry(
+        dependency_version_id=finding.dependency_version_id,
+        ecosystem=dependency.ecosystem,
+        package_name=dependency.package_name,
+        version=version.version,
+        is_direct=link.is_direct,
+        depth=link.depth,
+        osv_id=vulnerability.osv_id,
+        cve_id=vulnerability.cve_id,
+        advisory_key=vuln_match.advisory_key(
+            vulnerability.cve_id, vulnerability.osv_id
+        ),
+        summary=vulnerability.summary,
+        cvss_score=vulnerability.cvss_score,
+        epss_score=vulnerability.epss_score,
+        is_kev=vulnerability.is_kev,
+        published_at=vulnerability.published_at,
+        severity_label=metadata.get("severity_label"),
+        cvss_score_source=metadata.get("cvss_score_source"),
+    )
+
+
+def _dedupe_entries(entries: list[FindingEntry]) -> list[FindingEntry]:
+    """One entry per (dependency version, advisory), scored entry preferred."""
+    positions: dict[tuple[int, str], int] = {}
+    chosen: list[FindingEntry] = []
+    for entry in entries:
+        key = (entry.dependency_version_id, entry.advisory_key)
+        index = positions.get(key)
+        if index is None:
+            positions[key] = len(chosen)
+            chosen.append(entry)
+        elif chosen[index].cvss_score is None and entry.cvss_score is not None:
+            chosen[index] = entry
+    return chosen

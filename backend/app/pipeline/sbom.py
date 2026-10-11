@@ -487,8 +487,13 @@ def generate_sbom(
     warnings = list(result.warnings)
     graph_available = result.graph_available
     if go_state is not None:
-        warnings = go_warnings
+        warnings = list(go_warnings)
         graph_available = True
+    else:
+        # Keep the Go-graph failure reason. It is what explains a scan full of
+        # depth=-1 rows, and it was previously dropped here whenever the graph
+        # could not be resolved.
+        warnings.extend(go_warnings)
 
     _record_state(
         db,
