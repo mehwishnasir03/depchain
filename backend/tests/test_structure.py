@@ -1,0 +1,740 @@
+"""Tests for structural exposure (architecture zones -> dependency reachability).
+
+The pure parser and graph walk are tested directly, then the whole step is
+driven both through a faked Docker daemon and with an injected ``go list``
+stream, so the suite runs fully offline.
+
+Several tests exist because the design has sharp edges that a careless
+implementation gets wrong: distance must be the *shortest* path (a diamond must
+not report the longer route), a role shared by two zones keeps the *larger*
+exposure, an unreached dependency must have no row at all (never a zero), and
+re-running must replace rather than accumulate.
+"""
+
+import hashlib
+import json
+from pathlib import Path
+
+import pytest
+
+from app.db.models import (
+    Dependency,
+    DependencyRoleAssignment,
+    DependencyVersion,
+    FunctionalRole,
+    Release,
+    ReleaseDependency,
+    Scan,
+)
+from app.db.session import SessionLocal
+from app.pipeline import fetch, go_graph, structure
+from app.pipeline.structure import Computation, ZoneSpec, ZonesFile
+
+MAIN = "example.com/node"
+
+# --- synthetic Go project --------------------------------------------------
+
+
+def _pkg(import_path, module=None, imports=(), main=False, version="v1.0.0"):
+    package = {"ImportPath": import_path}
+    if imports:
+        package["Imports"] = list(imports)
+    if module is not None:
+        package["Module"] = {"Path": module, "Main": main, "Version": version}
+    return package
+
+
+def _stream(packages):
+    return "\n".join(json.dumps(p) for p in packages)
+
+
+# The import graph is deliberately shaped to exercise every rule at once:
+#   * dep/shared is imported directly by `consensus` (distance 1) but only via
+#     `storage/db` from `storage` (distance 2): a two-zone, two-role case.
+#   * `consensus` also reaches dep/shared through `bridge` (distance 2), so the
+#     shorter route must win.
+#   * `consensus/alt` reaches dep/shared only at distance 3, so a second zone
+#     with the same role must not weaken the consensus exposure.
+#   * dep/orphan is in the graph but no zone reaches it.
+LISTING = _stream(
+    [
+        _pkg(MAIN, MAIN, main=True, version="",
+             imports=[f"{MAIN}/consensus", f"{MAIN}/storage", f"{MAIN}/rpc"]),
+        _pkg(f"{MAIN}/consensus", MAIN, main=True, version="",
+             imports=[f"{MAIN}/bridge", "dep/shared", "dep/directonly"]),
+        _pkg(f"{MAIN}/bridge", MAIN, main=True, version="",
+             imports=["dep/shared"]),
+        _pkg(f"{MAIN}/consensus/alt", MAIN, main=True, version="",
+             imports=[f"{MAIN}/consensus/mid"]),
+        _pkg(f"{MAIN}/consensus/mid", MAIN, main=True, version="",
+             imports=[f"{MAIN}/consensus/deep"]),
+        _pkg(f"{MAIN}/consensus/deep", MAIN, main=True, version="",
+             imports=["dep/shared"]),
+        _pkg(f"{MAIN}/storage", MAIN, main=True, version="",
+             imports=[f"{MAIN}/storage/db"]),
+        _pkg(f"{MAIN}/storage/db", MAIN, main=True, version="",
+             imports=["dep/shared"]),
+        _pkg(f"{MAIN}/rpc", MAIN, main=True, version="",
+             imports=["dep/rpcdep", "dep/shared"]),
+        _pkg("dep/shared", "dep/shared", version="v1.0.0"),
+        _pkg("dep/directonly", "dep/directonly", version="v2.0.0"),
+        _pkg("dep/rpcdep", "dep/rpcdep", version="v3.0.0"),
+        _pkg("dep/orphan", "dep/orphan", version="v9.9.9"),
+    ]
+)
+
+
+def _zones_file(zones, roles=None):
+    if roles is None:
+        roles = {
+            "consensus": "consensus",
+            "storage": "storage",
+            "rpc_surface": "rpc",
+        }
+    return ZonesFile(
+        name="test",
+        path=Path("test_zones.json"),
+        sha256="0" * 64,
+        roles=roles,
+        zones=tuple(
+            ZoneSpec(id=zone_id, role=role, rationale="", patterns=tuple(patterns))
+            for zone_id, role, patterns in zones
+        ),
+    )
+
+
+ZONES = _zones_file(
+    [
+        ("consensus-main", "consensus", ["consensus"]),
+        ("consensus-alt", "consensus", ["consensus/alt"]),
+        ("storage", "storage", ["storage"]),
+        ("rpc", "rpc_surface", ["rpc"]),
+    ]
+)
+
+
+def _exposure(computation: Computation, module_path: str, role: str) -> float | None:
+    for assignment in computation.assignments:
+        if assignment.module_path == module_path and assignment.role == role:
+            return assignment.exposure
+    return None
+
+
+# --- parsing ---------------------------------------------------------------
+
+
+def test_parse_go_packages_reports_the_main_module_and_relative_paths():
+    graph = structure.parse_go_packages(LISTING)
+
+    assert graph.main_module == MAIN
+    # Relative paths, not full import paths: that is what patterns match.
+    assert graph.main_relative[f"{MAIN}/consensus"] == "consensus"
+    assert graph.main_relative[f"{MAIN}/storage/db"] == "storage/db"
+    # The root package is the empty string, and is still a first-party package.
+    assert graph.main_relative[MAIN] == ""
+    # Third-party modules are indexed without the main module.
+    assert graph.dependency_modules["dep/shared"] == "v1.0.0"
+    assert MAIN not in graph.dependency_modules
+
+
+def test_parse_go_packages_rejects_output_without_a_main_module():
+    only_deps = _stream([_pkg("dep/x", "dep/x")])
+    with pytest.raises(structure.StructureError):
+        structure.parse_go_packages(only_deps)
+
+
+# --- relative matching -----------------------------------------------------
+
+
+def test_patterns_match_relative_paths_not_full_import_paths():
+    """Regression: matching the full import path would never match a pattern
+    like "consensus" and every zone would silently seed nothing."""
+    assert structure.matches_any("consensus", ("consensus",)) is True
+    assert structure.matches_any("consensus/alt", ("consensus/*",)) is True
+    # '*' must span "/" so a subtree pattern covers deeper packages.
+    assert structure.matches_any("storage/db/pool", ("storage/*",)) is True
+    # A full import path must not match a relative pattern.
+    assert structure.matches_any(
+        "github.com/ethereum/go-ethereum/consensus", ("consensus",)
+    ) is False
+
+
+# --- distances and exposure ------------------------------------------------
+
+
+def test_shortest_distance_wins_on_a_diamond():
+    graph = structure.parse_go_packages(LISTING)
+    depths = structure.reachable_depths(graph, [f"{MAIN}/consensus"])
+
+    # Reached directly and via `bridge`; the direct edge is one hop.
+    assert depths[f"{MAIN}/consensus"] == 0
+    assert depths[f"{MAIN}/bridge"] == 1
+    assert depths["dep/shared"] == 1
+
+
+def test_exposure_is_the_inverse_of_distance():
+    # Only the far zone: dep/shared sits three hops away.
+    zones = _zones_file([("consensus-alt", "consensus", ["consensus/alt"])])
+    computation = structure.compute_structure(
+        structure.parse_go_packages(LISTING), zones
+    )
+
+    assert _exposure(computation, "dep/shared", "consensus") == pytest.approx(1 / 3)
+
+
+def test_a_direct_import_gets_full_exposure():
+    computation = structure.compute_structure(
+        structure.parse_go_packages(LISTING), ZONES
+    )
+
+    assert _exposure(computation, "dep/directonly", "consensus") == 1.0
+    assert _exposure(computation, "dep/rpcdep", "rpc_surface") == 1.0
+
+
+def test_a_dependency_reachable_from_two_zones_gets_two_roles():
+    computation = structure.compute_structure(
+        structure.parse_go_packages(LISTING), ZONES
+    )
+
+    roles_for_shared = {
+        assignment.role
+        for assignment in computation.assignments
+        if assignment.module_path == "dep/shared"
+    }
+    assert roles_for_shared == {"consensus", "storage", "rpc_surface"}
+    # storage reaches it only through storage/db, so half the exposure.
+    assert _exposure(computation, "dep/shared", "storage") == pytest.approx(0.5)
+
+
+def test_two_zones_sharing_a_role_keep_the_larger_exposure():
+    """consensus-main reaches dep/shared at 1.0, consensus-alt only at 1/3; the
+    role must keep 1.0, and there must be exactly one consensus row for it."""
+    computation = structure.compute_structure(
+        structure.parse_go_packages(LISTING), ZONES
+    )
+
+    consensus_rows = [
+        assignment
+        for assignment in computation.assignments
+        if assignment.module_path == "dep/shared" and assignment.role == "consensus"
+    ]
+    assert len(consensus_rows) == 1
+    assert consensus_rows[0].exposure == 1.0
+
+
+def test_unreached_dependency_has_no_assignment():
+    computation = structure.compute_structure(
+        structure.parse_go_packages(LISTING), ZONES
+    )
+
+    assert not any(
+        assignment.module_path == "dep/orphan" for assignment in computation.assignments
+    )
+
+
+def test_main_module_packages_are_never_assignments():
+    computation = structure.compute_structure(
+        structure.parse_go_packages(LISTING), ZONES
+    )
+
+    assert all(assignment.module_path != MAIN for assignment in computation.assignments)
+    assert all(
+        not assignment.module_path.startswith(f"{MAIN}/")
+        for assignment in computation.assignments
+    )
+
+
+def test_pattern_matching_is_relative_to_the_module():
+    """Only the package whose relative path is exactly `consensus` seeds the
+    zone; `consensus/alt` does not."""
+    zones = _zones_file([("consensus-main", "consensus", ["consensus"])])
+    computation = structure.compute_structure(
+        structure.parse_go_packages(LISTING), zones
+    )
+
+    # dep/shared comes from the exact `consensus` seed at distance 1...
+    assert _exposure(computation, "dep/shared", "consensus") == 1.0
+    # ...and not at distance 3 through consensus/alt.
+    assert next(
+        zone for zone in computation.zones if zone.id == "consensus-main"
+    ).seed_packages == 1
+
+
+# --- taxonomy loading and provenance --------------------------------------
+
+
+def test_load_zones_hashes_the_exact_file_bytes(tmp_path):
+    document = {
+        "name": "synthetic",
+        "roles": {"consensus": "c"},
+        "zones": [
+            {"id": "z", "role": "consensus", "patterns": ["core/*"], "rationale": "r"}
+        ],
+    }
+    raw = json.dumps(document).encode()
+    path = tmp_path / "geth_zones.json"
+    path.write_bytes(raw)
+
+    loaded = structure.load_zones(path)
+
+    assert loaded.sha256 == hashlib.sha256(raw).hexdigest()
+    assert loaded.roles == {"consensus": "c"}
+    assert loaded.zones[0].patterns == ("core/*",)
+
+
+def test_load_zones_hash_changes_with_content(tmp_path):
+    path = tmp_path / "geth_zones.json"
+    path.write_text(json.dumps({"roles": {"c": "c"}, "zones": [
+        {"id": "z", "role": "c", "patterns": ["a"]}
+    ]}))
+    first = structure.load_zones(path).sha256
+    path.write_text(json.dumps({"roles": {"c": "c"}, "zones": [
+        {"id": "z", "role": "c", "patterns": ["b"]}
+    ]}))
+    second = structure.load_zones(path).sha256
+    assert first != second
+
+
+def test_load_zones_rejects_an_unknown_role(tmp_path):
+    path = tmp_path / "geth_zones.json"
+    path.write_text(json.dumps({
+        "roles": {"consensus": "c"},
+        "zones": [{"id": "z", "role": "nonsense", "patterns": ["a"]}],
+    }))
+    with pytest.raises(structure.StructureError):
+        structure.load_zones(path)
+
+
+def test_the_shipped_taxonomy_loads_and_every_pattern_is_a_string():
+    zones = structure.load_zones()
+    assert zones.roles
+    for zone in zones.zones:
+        assert zone.role in zones.roles
+        assert zone.patterns
+        assert all(isinstance(pattern, str) and pattern for pattern in zone.patterns)
+
+
+# --- fake Docker (mirrors test_go_graph) -----------------------------------
+
+
+class _FakeContainer:
+    def __init__(self, stdout=b"", exit_code=0):
+        self.stdout = stdout
+        self.stderr = b""
+        self.exit_code = exit_code
+
+    def wait(self, timeout=None):
+        return {"StatusCode": self.exit_code}
+
+    def logs(self, stdout=True, stderr=False, tail=None):
+        if stdout and not stderr:
+            return self.stdout
+        if stderr and not stdout:
+            return self.stderr
+        return b""
+
+    def kill(self):
+        pass
+
+
+class _FakeImages:
+    def get(self, name):
+        return object()
+
+
+class _FakeVolumes:
+    def get(self, name):
+        return object()
+
+
+class _FakeContainers:
+    def __init__(self, work_container):
+        self._work = work_container
+        self.run_calls = []
+
+    def get(self, name):
+        raise fetch.NotFound(f"no such container: {name}")
+
+    def run(self, image, **kwargs):
+        self.run_calls.append({"image": image, **kwargs})
+        return self._work
+
+
+class _FakeDocker:
+    def __init__(self, work_container):
+        self.images = _FakeImages()
+        self.volumes = _FakeVolumes()
+        self.containers = _FakeContainers(work_container)
+
+
+def _container_output(listing, gomod=f"module {MAIN}\n", graph=""):
+    return (
+        f"{go_graph.GOMOD_MARKER}\n{gomod}\n"
+        f"{go_graph.GRAPH_MARKER}\n{graph}\n"
+        f"{go_graph.LIST_MARKER}\n{listing}\n"
+    ).encode()
+
+
+# --- database fixtures -----------------------------------------------------
+
+_tag_counter = __import__("itertools").count(1)
+
+
+@pytest.fixture(autouse=True)
+def clean_tables():
+    yield
+    db = SessionLocal()
+    try:
+        db.query(DependencyRoleAssignment).delete()
+        db.query(FunctionalRole).delete()
+        db.query(ReleaseDependency).delete()
+        db.query(DependencyVersion).delete()
+        db.query(Dependency).delete()
+        db.query(Scan).delete()
+        db.query(Release).delete()
+        db.commit()
+    finally:
+        db.close()
+
+
+@pytest.fixture()
+def scan_with_deps():
+    """A scan whose SBOM rows exist and whose SBOM step succeeded.
+
+    Four Go dependencies plus one non-Go one, so the unreached summary has both
+    a Go module the import graph never reaches and an ecosystem the Go graph
+    cannot speak about at all.
+    """
+    db = SessionLocal()
+    try:
+        release = Release(
+            client_id=1,
+            version_tag=f"v0.0.0-structure-{next(_tag_counter)}",
+            commit_sha="c" * 40,
+            released_at="2026-01-01T00:00:00Z",
+        )
+        db.add(release)
+        db.commit()
+        scan = Scan(
+            release_id=release.id,
+            status="succeeded",
+            config_json={"sbom": {"status": "succeeded"}},
+        )
+        db.add(scan)
+        db.commit()
+        for ecosystem, name, version in [
+            ("golang", "dep/shared", "v1.0.0"),
+            ("golang", "dep/directonly", "v2.0.0"),
+            ("golang", "dep/rpcdep", "v3.0.0"),
+            ("golang", "dep/orphan", "v9.9.9"),
+            ("github", "actions/checkout", "v4"),
+        ]:
+            dependency = Dependency(ecosystem=ecosystem, package_name=name)
+            db.add(dependency)
+            db.commit()
+            dep_version = DependencyVersion(
+                dependency_id=dependency.id, version=version
+            )
+            db.add(dep_version)
+            db.commit()
+            db.add(
+                ReleaseDependency(
+                    scan_id=scan.id,
+                    dependency_version_id=dep_version.id,
+                    is_direct=False,
+                    depth=go_graph.DEPTH_UNKNOWN,
+                )
+            )
+        db.commit()
+        return scan.id
+    finally:
+        db.close()
+
+
+def _assign(scan_id, *, metadata=None, docker_client=None, zones_file=ZONES):
+    db = SessionLocal()
+    try:
+        scan = db.get(Scan, scan_id)
+        return structure.assign_structure(
+            db,
+            scan,
+            docker_client=docker_client,
+            volume="depchain-scan-1",
+            zones_file=zones_file,
+            metadata=metadata,
+        )
+    finally:
+        db.close()
+
+
+def _assignment_rows(scan_id):
+    db = SessionLocal()
+    try:
+        return {
+            (row[0], row[1]): row[2]
+            for row in db.query(
+                Dependency.package_name,
+                FunctionalRole.slug,
+                DependencyRoleAssignment.structural_exposure,
+            )
+            .join(
+                DependencyVersion,
+                DependencyVersion.id
+                == DependencyRoleAssignment.dependency_version_id,
+            )
+            .join(Dependency, Dependency.id == DependencyVersion.dependency_id)
+            .join(
+                FunctionalRole,
+                FunctionalRole.id == DependencyRoleAssignment.functional_role_id,
+            )
+            .filter(DependencyRoleAssignment.scan_id == scan_id)
+            .all()
+        }
+    finally:
+        db.close()
+
+
+def _state(scan_id):
+    db = SessionLocal()
+    try:
+        return structure.structure_state(db.get(Scan, scan_id))
+    finally:
+        db.close()
+
+
+# --- end to end: pure input ------------------------------------------------
+
+
+def test_assign_structure_stores_rows_from_an_injected_stream(scan_with_deps):
+    result = _assign(
+        scan_with_deps, metadata=go_graph.GoMetadata(listing=LISTING)
+    )
+
+    assert result is not None
+    rows = _assignment_rows(scan_with_deps)
+    assert rows[("dep/shared", "consensus")] == 1.0
+    assert rows[("dep/shared", "storage")] == pytest.approx(0.5)
+    assert rows[("dep/shared", "rpc_surface")] == 1.0
+    assert rows[("dep/directonly", "consensus")] == 1.0
+    assert rows[("dep/rpcdep", "rpc_surface")] == 1.0
+
+
+def test_assign_structure_leaves_unreached_dependencies_without_a_row(scan_with_deps):
+    result = _assign(
+        scan_with_deps, metadata=go_graph.GoMetadata(listing=LISTING)
+    )
+
+    rows = _assignment_rows(scan_with_deps)
+    assert not any(name == "dep/orphan" for name, _role in rows)
+    assert not any(name == "actions/checkout" for name, _role in rows)
+    # The dependency count is the whole scan; reached is only what has rows.
+    assert result.dependency_total == 5
+    assert result.reached_dependencies == 3
+    assert result.unreached_dependencies == 2
+    assert result.assignments == 5
+
+
+def test_assign_structure_records_the_unreached_reason_and_names(scan_with_deps):
+    _assign(scan_with_deps, metadata=go_graph.GoMetadata(listing=LISTING))
+
+    state = _state(scan_with_deps)
+    assert state["status"] == "succeeded"
+    assert state["unreached_dependencies"] == 2
+    # Never claims to know *why* beyond "the import graph did not reach it".
+    assert state["unreached_reason"] == structure.NOT_REACHED_REASON
+    assert any("dep/orphan" in entry for entry in state["unreached"])
+    assert any("actions/checkout" in entry for entry in state["unreached"])
+
+
+def test_assign_structure_records_taxonomy_provenance(scan_with_deps):
+    zones = _zones_file([("consensus-main", "consensus", ["consensus"])])
+    result = _assign(
+        scan_with_deps,
+        metadata=go_graph.GoMetadata(listing=LISTING),
+        zones_file=zones,
+    )
+
+    assert result.provenance["zones_sha256"] == zones.sha256
+    assert result.provenance["method"] == "rule"
+    state = _state(scan_with_deps)
+    assert state["provenance"]["zones_sha256"] == zones.sha256
+
+
+def test_assign_structure_creates_the_role_vocabulary(scan_with_deps):
+    _assign(scan_with_deps, metadata=go_graph.GoMetadata(listing=LISTING))
+
+    db = SessionLocal()
+    try:
+        slugs = {row[0] for row in db.query(FunctionalRole.slug).all()}
+    finally:
+        db.close()
+    assert {"consensus", "storage", "rpc_surface"} <= slugs
+
+
+def test_re_running_replaces_this_scans_assignments(scan_with_deps):
+    """A stale assignment must not survive a re-run, and rows must not double."""
+    first = _assign(scan_with_deps, metadata=go_graph.GoMetadata(listing=LISTING))
+    assert first.assignments == 5
+
+    # Plant a stale row as if a previous, different taxonomy had produced it.
+    db = SessionLocal()
+    try:
+        other_role = db.query(FunctionalRole).filter_by(slug="storage").one()
+        version = (
+            db.query(DependencyVersion)
+            .join(Dependency, Dependency.id == DependencyVersion.dependency_id)
+            .filter(Dependency.package_name == "dep/orphan")
+            .one()
+        )
+        db.add(
+            DependencyRoleAssignment(
+                scan_id=scan_with_deps,
+                dependency_version_id=version.id,
+                functional_role_id=other_role.id,
+                method="rule",
+                confidence=None,
+                structural_exposure=0.25,
+            )
+        )
+        db.commit()
+    finally:
+        db.close()
+
+    before = _assignment_rows(scan_with_deps)
+    assert ("dep/orphan", "storage") in before
+
+    second = _assign(scan_with_deps, metadata=go_graph.GoMetadata(listing=LISTING))
+
+    after = _assignment_rows(scan_with_deps)
+    assert second.assignments == 5
+    assert ("dep/orphan", "storage") not in after
+    assert len(after) == 5
+
+
+def test_assign_structure_refuses_a_scan_without_a_successful_sbom(scan_with_deps):
+    db = SessionLocal()
+    try:
+        scan = db.get(Scan, scan_with_deps)
+        scan.config_json = {}
+        db.commit()
+    finally:
+        db.close()
+
+    result = _assign(
+        scan_with_deps, metadata=go_graph.GoMetadata(listing=LISTING)
+    )
+
+    assert result is None
+    state = _state(scan_with_deps)
+    assert state["status"] == "failed"
+    assert "SBOM" in state["failure_reason"]
+
+
+def test_assign_structure_records_failure_when_the_stream_is_unusable(scan_with_deps):
+    result = _assign(
+        scan_with_deps, metadata=go_graph.GoMetadata(listing="not json at all")
+    )
+
+    assert result is None
+    state = _state(scan_with_deps)
+    assert state["status"] == "failed"
+    assert state["status"] != "running"
+    # No assignments were written.
+    assert _assignment_rows(scan_with_deps) == {}
+
+
+# --- end to end: through a fake Docker daemon ------------------------------
+
+
+def test_assign_structure_through_a_faked_docker_daemon(scan_with_deps):
+    fake = _FakeDocker(_FakeContainer(stdout=_container_output(LISTING)))
+
+    result = _assign(scan_with_deps, docker_client=fake)
+
+    assert result is not None
+    assert result.assignments == 5
+    # The source volume was mounted read-only, as the depth step does. The first
+    # run call is the module-cache ownership fix, so find the analysis container.
+    work = next(
+        call
+        for call in fake.containers.run_calls
+        if call.get("labels", {}).get("depchain.step") == "go-mod-graph"
+    )
+    assert work["volumes"]["depchain-scan-1"]["mode"] == "ro"
+
+
+# --- HTTP surface ----------------------------------------------------------
+
+
+def test_post_structure_gates_on_fetch_and_sbom(client, scan_with_deps, monkeypatch):
+    # A no-op background step: this test is about the gate, not the analysis.
+    monkeypatch.setattr(structure, "assign_structure", lambda *a, **k: None)
+
+    db = SessionLocal()
+    try:
+        scan = db.get(Scan, scan_with_deps)
+        scan.status = "running"
+        db.commit()
+    finally:
+        db.close()
+    assert client.post(f"/scans/{scan_with_deps}/structure").status_code == 409
+
+    db = SessionLocal()
+    try:
+        scan = db.get(Scan, scan_with_deps)
+        scan.status = "succeeded"
+        scan.config_json = {}
+        db.commit()
+    finally:
+        db.close()
+    assert client.post(f"/scans/{scan_with_deps}/structure").status_code == 409
+
+    db = SessionLocal()
+    try:
+        scan = db.get(Scan, scan_with_deps)
+        scan.config_json = {"sbom": {"status": "succeeded"}}
+        db.commit()
+    finally:
+        db.close()
+    accepted = client.post(f"/scans/{scan_with_deps}/structure")
+    assert accepted.status_code == 200
+    assert accepted.json()["status"] == structure.STATUS_PENDING
+
+    assert client.post("/scans/999999/structure").status_code == 404
+
+
+def test_get_exposure_groups_roles_and_filters(client, scan_with_deps):
+    _assign(scan_with_deps, metadata=go_graph.GoMetadata(listing=LISTING))
+
+    response = client.get(f"/scans/{scan_with_deps}/exposure")
+    assert response.status_code == 200
+    body = response.json()
+
+    shared = next(
+        entry for entry in body["entries"] if entry["package_name"] == "dep/shared"
+    )
+    assert shared["max_exposure"] == 1.0
+    assert {role["role"] for role in shared["roles"]} == {
+        "consensus",
+        "storage",
+        "rpc_surface",
+    }
+    assert body["unreached_count"] == 2
+    assert {item["package_name"] for item in body["unreached"]} == {
+        "dep/orphan",
+        "actions/checkout",
+    }
+
+    only_storage = client.get(
+        f"/scans/{scan_with_deps}/exposure", params={"role": "storage"}
+    ).json()
+    assert {entry["package_name"] for entry in only_storage["entries"]} == {"dep/shared"}
+
+    high = client.get(
+        f"/scans/{scan_with_deps}/exposure", params={"min_exposure": 1.0}
+    ).json()
+    assert {entry["package_name"] for entry in high["entries"]} == {
+        "dep/shared",
+        "dep/directonly",
+        "dep/rpcdep",
+    }

@@ -5,15 +5,17 @@ from sqlalchemy.orm import Session
 
 from app.db.models import (
     Dependency,
+    DependencyRoleAssignment,
     DependencyVersion,
     Finding,
+    FunctionalRole,
     Release,
     ReleaseDependency,
     Scan,
     Vulnerability,
 )
 from app.db.session import SessionLocal, get_db
-from app.pipeline import fetch, sbom as sbom_pipeline
+from app.pipeline import fetch, sbom as sbom_pipeline, structure
 from app.pipeline import vuln_match
 from app.pipeline.osv_client import OSV_API_BASE
 from app.schemas.sbom import (
@@ -22,6 +24,13 @@ from app.schemas.sbom import (
     SbomAccepted,
 )
 from app.schemas.scan import FetchAccepted, ScanRead
+from app.schemas.structure import (
+    DependencyExposure,
+    ExposureList,
+    RoleExposure,
+    StructureAccepted,
+    UnreachedDependency,
+)
 from app.schemas.vuln import (
     FindingEntry,
     FindingList,
@@ -384,3 +393,217 @@ def _dedupe_entries(entries: list[FindingEntry]) -> list[FindingEntry]:
         elif chosen[index].cvss_score is None and entry.cvss_score is not None:
             chosen[index] = entry
     return chosen
+
+
+def _run_structure_in_background(scan_id: int) -> None:
+    """Compute structural exposure on a fresh session, outside the request's."""
+    db = SessionLocal()
+    try:
+        scan = db.get(Scan, scan_id)
+        if scan is None:
+            logger.error("Scan %s vanished before structural analysis", scan_id)
+            return
+        structure.assign_structure(db, scan)
+    except Exception:  # noqa: BLE001 - never let a background task escape
+        logger.exception("Unhandled error computing structure for scan %s", scan_id)
+    finally:
+        db.close()
+
+
+@router.post("/scans/{scan_id}/structure", response_model=StructureAccepted)
+def start_structure(
+    scan_id: int,
+    background: BackgroundTasks,
+    db: Session = Depends(get_db),
+) -> StructureAccepted:
+    scan = db.get(Scan, scan_id)
+    if scan is None:
+        raise HTTPException(
+            status_code=404, detail=f"Scan with id {scan_id} not found"
+        )
+    if scan.status != fetch.STATUS_SUCCEEDED:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                f"scan {scan_id} is '{scan.status}'; structural exposure "
+                f"requires a successful fetch ('{fetch.STATUS_SUCCEEDED}')"
+            ),
+        )
+    if (scan.config_json or {}).get("sbom", {}).get("status") != "succeeded":
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                f"scan {scan_id} has no successful SBOM; run the SBOM step first"
+            ),
+        )
+
+    background.add_task(_run_structure_in_background, scan_id)
+    logger.info("Queued structural exposure analysis for scan %s", scan_id)
+    return StructureAccepted(
+        scan_id=scan_id,
+        status=structure.STATUS_PENDING,
+        zones_file=structure.ZONES_FILE_NAME,
+    )
+
+
+@router.get("/scans/{scan_id}/exposure", response_model=ExposureList)
+def list_exposure(
+    scan_id: int,
+    db: Session = Depends(get_db),
+    role: str | None = Query(
+        default=None, description="Only dependencies reachable through this role"
+    ),
+    min_exposure: float | None = Query(
+        default=None, ge=0.0, le=1.0,
+        description="Only dependencies whose maximum exposure is at least this",
+    ),
+    limit: int = Query(default=200, ge=1, le=5000),
+    offset: int = Query(default=0, ge=0),
+) -> ExposureList:
+    scan = db.get(Scan, scan_id)
+    if scan is None:
+        raise HTTPException(
+            status_code=404, detail=f"Scan with id {scan_id} not found"
+        )
+
+    rows = (
+        db.query(
+            DependencyRoleAssignment.dependency_version_id,
+            FunctionalRole.slug,
+            DependencyRoleAssignment.structural_exposure,
+            Dependency.ecosystem,
+            Dependency.package_name,
+            DependencyVersion.version,
+            ReleaseDependency.is_direct,
+            ReleaseDependency.depth,
+        )
+        .join(
+            FunctionalRole,
+            FunctionalRole.id == DependencyRoleAssignment.functional_role_id,
+        )
+        .join(
+            DependencyVersion,
+            DependencyVersion.id == DependencyRoleAssignment.dependency_version_id,
+        )
+        .join(Dependency, Dependency.id == DependencyVersion.dependency_id)
+        .join(
+            ReleaseDependency,
+            ReleaseDependency.dependency_version_id
+            == DependencyRoleAssignment.dependency_version_id,
+        )
+        .filter(
+            DependencyRoleAssignment.scan_id == scan_id,
+            ReleaseDependency.scan_id == scan_id,
+        )
+    )
+    if role is not None:
+        rows = rows.filter(FunctionalRole.slug == role)
+
+    # A scan has a few hundred assignments at most; group in memory so the
+    # per-dependency role list and max exposure are computed in one pass.
+    grouped: dict[int, dict[str, object]] = {}
+    for (
+        dependency_version_id,
+        slug,
+        exposure,
+        ecosystem,
+        package_name,
+        version,
+        is_direct,
+        depth,
+    ) in rows.all():
+        entry = grouped.setdefault(
+            dependency_version_id,
+            {
+                "dependency_version_id": dependency_version_id,
+                "ecosystem": ecosystem,
+                "package_name": package_name,
+                "version": version,
+                "is_direct": bool(is_direct),
+                "depth": depth,
+                "roles": {},
+            },
+        )
+        role_exposures: dict[str, float] = entry["roles"]  # type: ignore[assignment]
+        role_exposures[slug] = max(role_exposures.get(slug, 0.0), exposure or 0.0)
+
+    entries: list[DependencyExposure] = []
+    for entry in grouped.values():
+        role_exposures = entry["roles"]  # type: ignore[assignment]
+        roles = [
+            RoleExposure(role=slug, exposure=exposure)
+            for slug, exposure in sorted(role_exposures.items())
+        ]
+        max_exposure = max((item.exposure for item in roles), default=0.0)
+        entries.append(
+            DependencyExposure(
+                dependency_version_id=entry["dependency_version_id"],  # type: ignore[arg-type]
+                ecosystem=entry["ecosystem"],  # type: ignore[arg-type]
+                package_name=entry["package_name"],  # type: ignore[arg-type]
+                version=entry["version"],  # type: ignore[arg-type]
+                is_direct=entry["is_direct"],  # type: ignore[arg-type]
+                depth=entry["depth"],  # type: ignore[arg-type]
+                roles=roles,
+                max_exposure=max_exposure,
+            )
+        )
+
+    if min_exposure is not None:
+        entries = [item for item in entries if item.max_exposure >= min_exposure]
+
+    entries.sort(key=lambda item: (-item.max_exposure, item.package_name, item.version))
+    total = len(entries)
+    direct_count = sum(1 for item in entries if item.is_direct)
+
+    state = structure.structure_state(scan)
+    unreached = _unreached_dependencies(db, scan_id)
+    return ExposureList(
+        scan_id=scan_id,
+        total=total,
+        direct_count=direct_count,
+        entries=entries[offset : offset + limit],
+        unreached_count=len(unreached),
+        unreached=unreached,
+        warnings=list(state.get("warnings") or []),
+        state=state or None,
+    )
+
+
+def _unreached_dependencies(db: Session, scan_id: int) -> list[UnreachedDependency]:
+    """Dependencies of a scan that no role assignment reaches."""
+    assigned = {
+        row[0]
+        for row in db.query(DependencyRoleAssignment.dependency_version_id)
+        .filter(DependencyRoleAssignment.scan_id == scan_id)
+        .all()
+    }
+    rows = (
+        db.query(
+            ReleaseDependency.dependency_version_id,
+            Dependency.ecosystem,
+            Dependency.package_name,
+            DependencyVersion.version,
+        )
+        .join(
+            DependencyVersion,
+            DependencyVersion.id == ReleaseDependency.dependency_version_id,
+        )
+        .join(Dependency, Dependency.id == DependencyVersion.dependency_id)
+        .filter(ReleaseDependency.scan_id == scan_id)
+        .order_by(
+            Dependency.ecosystem,
+            Dependency.package_name,
+            DependencyVersion.version,
+        )
+        .all()
+    )
+    return [
+        UnreachedDependency(
+            dependency_version_id=dependency_version_id,
+            ecosystem=ecosystem,
+            package_name=package_name,
+            version=version,
+        )
+        for dependency_version_id, ecosystem, package_name, version in rows
+        if dependency_version_id not in assigned
+    ]
