@@ -1,0 +1,132 @@
+{
+  "layout": "v1.10",
+  "source_release": "go-ethereum v1.10.26",
+  "derived_from_scans": [7],
+  "description": "Architectural zones of go-ethereum v1.10.x, derived from the first-party package inventory of v1.10.26. Patterns are glob-style and are matched against a first-party package's import path with the module prefix (github.com/ethereum/go-ethereum) removed. '*' may span '/', so 'les/*' covers the whole LES subtree. Every pattern below matches at least one package that exists in this release. This layout keeps LES and the light client; it has no triedb subtree and no separate core/txpool package.",
+  "hub_packages": ["core", "cmd", "internal", "internal/ethapi"],
+  "zones": [
+    {
+      "id": "consensus-engine",
+      "role": "consensus",
+      "rationale": "Block production and validation: the chain rules (core and its type/vm subtrees), the state object database, assembly and bloom helpers, fork identifiers, protocol parameters, the engine boundary, consensus algorithms and the miner.",
+      "patterns": [
+        "consensus",
+        "consensus/*",
+        "core",
+        "core/types",
+        "core/asm",
+        "core/beacon",
+        "core/bloombits",
+        "core/forkid",
+        "core/vm",
+        "core/vm/*",
+        "core/state",
+        "core/state/*",
+        "params",
+        "eth/catalyst",
+        "miner",
+        "miner/*"
+      ]
+    },
+    {
+      "id": "storage",
+      "role": "storage",
+      "rationale": "Where chain data lives: the key-value database backends (ethdb), the Merkle trie and the low-level database that core/rawdb exposes.",
+      "patterns": [
+        "ethdb",
+        "ethdb/*",
+        "trie",
+        "core/rawdb"
+      ]
+    },
+    {
+      "id": "p2p-network",
+      "role": "p2p_networking",
+      "rationale": "The peer transport (p2p), the ETH/SNAP wire protocols and their block/transaction sync machinery, and the light-client LES stack.",
+      "patterns": [
+        "p2p",
+        "p2p/*",
+        "eth",
+        "eth/downloader",
+        "eth/fetcher",
+        "eth/protocols/*",
+        "les",
+        "les/*",
+        "light"
+      ]
+    },
+    {
+      "id": "rpc-surface",
+      "role": "rpc_surface",
+      "rationale": "Everything an operator or client can call from outside the node: the JSON-RPC server, GraphQL, the JS console and its runtime, the web3-exposed APIs, the tracer packages, debug endpoints and the Go client libraries.",
+      "patterns": [
+        "rpc",
+        "internal/ethapi",
+        "graphql",
+        "ethclient",
+        "ethclient/*",
+        "internal/web3ext",
+        "internal/jsre",
+        "internal/jsre/*",
+        "console",
+        "console/*",
+        "internal/debug",
+        "eth/filters",
+        "eth/gasprice",
+        "eth/tracers",
+        "eth/tracers/*"
+      ]
+    },
+    {
+      "id": "cryptography",
+      "role": "cryptography",
+      "rationale": "Primitive algorithm packages: hashing (keccak, blake2b), signature curves (secp256k1), pairing-friendly curves (bn256, bls12381) and ECIES.",
+      "patterns": [
+        "crypto",
+        "crypto/*"
+      ]
+    },
+    {
+      "id": "cli-tooling",
+      "role": "cli_tooling",
+      "rationale": "Command-line entry points (cmd) and the build, flag, testing and code-generation tooling shipped inside the repository.",
+      "patterns": [
+        "cmd/*",
+        "internal/build",
+        "internal/cmdtest",
+        "internal/flags",
+        "internal/guide",
+        "internal/utesting",
+        "rlp/rlpgen"
+      ]
+    },
+    {
+      "id": "other",
+      "role": "other",
+      "rationale": "Repository subsystems that are none of the above: account and key management, node wiring and configuration, monitoring, serialization helpers, the mobile bindings, the checkpoint oracle contract and test support.",
+      "patterns": [
+        "accounts",
+        "accounts/*",
+        "signer/*",
+        "common",
+        "common/*",
+        "eth/ethconfig",
+        "log",
+        "metrics",
+        "metrics/*",
+        "node",
+        "event",
+        "ethstats",
+        "mobile",
+        "contracts/*",
+        "internal/shutdowncheck",
+        "internal/syncx",
+        "internal/testlog",
+        "rlp",
+        "rlp/internal/*",
+        "tests",
+        "tests/*"
+      ]
+    }
+  ]
+}

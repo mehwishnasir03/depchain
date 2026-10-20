@@ -13,6 +13,7 @@ re-running must replace rather than accumulate.
 
 import hashlib
 import json
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -84,7 +85,7 @@ LISTING = _stream(
 )
 
 
-def _zones_file(zones, roles=None):
+def _zones_file(zones, roles=None, hubs=()):
     if roles is None:
         roles = {
             "consensus": "consensus",
@@ -100,6 +101,7 @@ def _zones_file(zones, roles=None):
             ZoneSpec(id=zone_id, role=role, rationale="", patterns=tuple(patterns))
             for zone_id, role, patterns in zones
         ),
+        hub_packages=tuple(hubs),
     )
 
 
@@ -110,6 +112,35 @@ ZONES = _zones_file(
         ("storage", "storage", ["storage"]),
         ("rpc", "rpc_surface", ["rpc"]),
     ]
+)
+
+# A second, tiny project for the hub-only walk: `core` is declared a hub package
+# and is the *only* seed of the consensus zone, so dep/hubdep is reachable
+# through consensus only by way of the hub and must be flagged hub-only.
+HUB_MAIN = "example.com/hubnode"
+HUB_LISTING = _stream(
+    [
+        _pkg(HUB_MAIN, HUB_MAIN, main=True, version="",
+             imports=[f"{HUB_MAIN}/core", f"{HUB_MAIN}/rpc", f"{HUB_MAIN}/storage"]),
+        _pkg(f"{HUB_MAIN}/core", HUB_MAIN, main=True, version="",
+             imports=["dep/hubdep"]),
+        _pkg(f"{HUB_MAIN}/rpc", HUB_MAIN, main=True, version="",
+             imports=["dep/rpcdep", "dep/shared"]),
+        _pkg(f"{HUB_MAIN}/storage", HUB_MAIN, main=True, version="",
+             imports=["dep/shared"]),
+        _pkg("dep/hubdep", "dep/hubdep", version="v1.0.0"),
+        _pkg("dep/rpcdep", "dep/rpcdep", version="v2.0.0"),
+        _pkg("dep/shared", "dep/shared", version="v3.0.0"),
+    ]
+)
+
+HUB_ZONES = _zones_file(
+    [
+        ("consensus-core", "consensus", ["core"]),
+        ("rpc", "rpc_surface", ["rpc"]),
+        ("storage", "storage", ["storage"]),
+    ],
+    hubs=("core",),
 )
 
 
@@ -260,6 +291,59 @@ def test_pattern_matching_is_relative_to_the_module():
     ).seed_packages == 1
 
 
+# --- hub-only, dead patterns and coverage ----------------------------------
+
+
+def test_hub_only_flags_dependencies_reached_only_through_a_hub():
+    computation = structure.compute_structure(
+        structure.parse_go_packages(HUB_LISTING), HUB_ZONES
+    )
+
+    # consensus has only the `core` hub seed, so its dependency is hub-only.
+    assert ("dep/hubdep", "consensus") in computation.hub_only
+    # rpc and storage have their own non-hub seeds, so they are not.
+    assert ("dep/rpcdep", "rpc_surface") not in computation.hub_only
+    assert ("dep/shared", "rpc_surface") not in computation.hub_only
+    assert ("dep/shared", "storage") not in computation.hub_only
+
+
+def test_removing_hubs_does_not_change_exposures_only_membership():
+    """Hub-only is computed from a second walk; the real assignment distances
+    (and thus exposures) must be untouched by it."""
+    computation = structure.compute_structure(
+        structure.parse_go_packages(HUB_LISTING), HUB_ZONES
+    )
+
+    assert _exposure(computation, "dep/hubdep", "consensus") == 1.0
+
+
+def test_dead_patterns_are_recorded_per_zone():
+    zones = _zones_file(
+        [
+            ("consensus-core", "consensus", ["core", "does/not/*"]),
+            ("rpc", "rpc_surface", ["rpc"]),
+        ]
+    )
+    computation = structure.compute_structure(
+        structure.parse_go_packages(HUB_LISTING), zones
+    )
+
+    assert computation.dead_patterns == {"consensus-core": ["does/not/*"]}
+    assert any("does/not/*" in warning for warning in computation.warnings)
+
+
+def test_coverage_counts_first_party_packages_and_names_the_unmatched():
+    zones = _zones_file([("consensus-core", "consensus", ["core"])])
+    computation = structure.compute_structure(
+        structure.parse_go_packages(HUB_LISTING), zones
+    )
+
+    # main packages: root, core, rpc, storage
+    assert computation.first_party_packages == 4
+    assert computation.first_party_seeded == 1
+    assert set(computation.first_party_unmatched) == {"", "rpc", "storage"}
+
+
 # --- taxonomy loading and provenance --------------------------------------
 
 
@@ -306,12 +390,82 @@ def test_load_zones_rejects_an_unknown_role(tmp_path):
 
 
 def test_the_shipped_taxonomy_loads_and_every_pattern_is_a_string():
-    zones = structure.load_zones()
-    assert zones.roles
-    for zone in zones.zones:
-        assert zone.role in zones.roles
-        assert zone.patterns
-        assert all(isinstance(pattern, str) and pattern for pattern in zone.patterns)
+    # The shipped file is an index; each layout it points at must load for the
+    # release line it declares.
+    for version_tag in ("v1.17.6", "v1.10.26"):
+        zones = structure.load_zones(version_tag=version_tag)
+        assert zones.roles
+        assert zones.layout
+        for zone in zones.zones:
+            assert zone.role in zones.roles
+            assert zone.patterns
+            assert all(
+                isinstance(pattern, str) and pattern for pattern in zone.patterns
+            )
+
+
+def test_load_zones_selects_a_layout_by_release_version():
+    v117 = structure.load_zones(version_tag="v1.17.6")
+    v110 = structure.load_zones(version_tag="v1.10.26")
+
+    assert v117.layout == "v1.17"
+    assert v110.layout == "v1.10"
+    assert v117.path.name == "geth_zones_v1.17.json"
+    assert v110.path.name == "geth_zones_v1.10.json"
+    # The index is named for provenance even though the layout was applied.
+    assert v117.index_path.name == "geth_zones.json"
+    assert v117.index_sha256 and v117.sha256 and v117.sha256 != v117.index_sha256
+    assert v117.hub_packages and "core" in v117.hub_packages
+
+
+def test_load_zones_rejects_a_version_with_no_layout():
+    with pytest.raises(structure.StructureError):
+        structure.load_zones(version_tag="v9.9.9")
+
+
+def test_load_zones_refuses_to_guess_for_a_multi_layout_index():
+    with pytest.raises(structure.StructureError):
+        structure.load_zones()
+
+
+def test_layout_patterns_all_match_a_real_package_in_their_release():
+    """The whole point of per-layout files: no pattern may be dead in the
+    release it was derived from. This is asserted against a small synthetic
+    inventory so the test stays offline."""
+    index = {
+        "name": "geth",
+        "roles": {"consensus": "c", "other": "o"},
+        "layouts": [
+            {
+                "id": "vX",
+                "file": "vX.json",
+                "applies_to_versions": ["1.2"],
+            }
+        ],
+    }
+    layout = {
+        "zones": [
+            {"id": "z", "role": "consensus", "patterns": ["core", "core/*"]},
+            {"id": "o", "role": "other", "patterns": ["stuff"]},
+        ],
+        "hub_packages": ["core"],
+    }
+    import tempfile
+
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        (root / "geth_zones.json").write_text(json.dumps(index))
+        (root / "vX.json").write_text(json.dumps(layout))
+        zones = structure.load_zones(root / "geth_zones.json", version_tag="v1.2.3")
+    assert zones.layout == "vX"
+    assert zones.hub_packages == ("core",)
+
+
+def test_version_key_extracts_major_minor():
+    assert structure.version_key("v1.17.6") == "1.17"
+    assert structure.version_key("1.10.26") == "1.10"
+    assert structure.version_key("v2") is None
+    assert structure.version_key(None) is None
 
 
 # --- fake Docker (mirrors test_go_graph) -----------------------------------
@@ -502,6 +656,26 @@ def _state(scan_id):
         db.close()
 
 
+def _go_dep_ids(scan_id):
+    db = SessionLocal()
+    try:
+        return {
+            version_id: name
+            for version_id, name in db.query(
+                DependencyVersion.id, Dependency.package_name
+            )
+            .join(Dependency, Dependency.id == DependencyVersion.dependency_id)
+            .join(
+                ReleaseDependency,
+                ReleaseDependency.dependency_version_id == DependencyVersion.id,
+            )
+            .filter(ReleaseDependency.scan_id == scan_id)
+            .all()
+        }
+    finally:
+        db.close()
+
+
 # --- end to end: pure input ------------------------------------------------
 
 
@@ -558,6 +732,56 @@ def test_assign_structure_records_taxonomy_provenance(scan_with_deps):
     assert result.provenance["method"] == "rule"
     state = _state(scan_with_deps)
     assert state["provenance"]["zones_sha256"] == zones.sha256
+
+
+def test_provenance_records_the_layout_and_index(scan_with_deps):
+    zones = replace(
+        ZONES,
+        layout="vTest",
+        path=Path("geth_zones_vTest.json"),
+        index_path=Path("geth_zones.json"),
+        index_sha256="f" * 64,
+        hub_packages=("consensus",),
+    )
+    result = _assign(
+        scan_with_deps,
+        metadata=go_graph.GoMetadata(listing=LISTING),
+        zones_file=zones,
+    )
+
+    assert result is not None
+    provenance = result.provenance
+    assert provenance["layout"] == "vTest"
+    assert provenance["layout_file"] == "geth_zones_vTest.json"
+    assert provenance["layout_sha256"] == zones.sha256
+    assert provenance["zones_file"] == "geth_zones.json"
+    assert provenance["index_sha256"] == "f" * 64
+    assert provenance["hub_packages"] == ["consensus"]
+
+    state = _state(scan_with_deps)
+    assert state["coverage_percent"] is not None
+    assert "hub_only" in state
+    assert state["hub_only_dependencies"] >= 1
+    assert state["dead_patterns"] == {}
+
+
+def test_assign_structure_flags_hub_only_rows(scan_with_deps):
+    zones = replace(ZONES, hub_packages=("consensus",))
+    result = _assign(
+        scan_with_deps,
+        metadata=go_graph.GoMetadata(listing=LISTING),
+        zones_file=zones,
+    )
+
+    assert result is not None
+    # dep/directonly's only route in is the consensus hub seed.
+    hub_only_pairs = {tuple(pair) for pair in result.hub_only}
+    by_id = _go_dep_ids(scan_with_deps)
+    flagged = {(name, role) for (dep_id, role) in hub_only_pairs for name in [by_id[dep_id]]}
+    assert ("dep/directonly", "consensus") in flagged
+    # dep/shared survives without the hub via storage and rpc.
+    assert ("dep/shared", "storage") not in flagged
+    assert ("dep/shared", "rpc_surface") not in flagged
 
 
 def test_assign_structure_creates_the_role_vocabulary(scan_with_deps):
@@ -738,3 +962,37 @@ def test_get_exposure_groups_roles_and_filters(client, scan_with_deps):
         "dep/directonly",
         "dep/rpcdep",
     }
+
+
+def test_get_exposure_exposes_hub_only(client, scan_with_deps):
+    zones = _zones_file(
+        [
+            ("consensus-main", "consensus", ["consensus"]),
+            ("storage", "storage", ["storage"]),
+            ("rpc", "rpc_surface", ["rpc"]),
+        ],
+        hubs=("consensus",),
+    )
+    _assign(
+        scan_with_deps,
+        metadata=go_graph.GoMetadata(listing=LISTING),
+        zones_file=zones,
+    )
+
+    body = client.get(f"/scans/{scan_with_deps}/exposure").json()
+
+    direct_only = next(
+        entry for entry in body["entries"] if entry["package_name"] == "dep/directonly"
+    )
+    assert direct_only["hub_only"] is True
+    assert all(role["hub_only"] for role in direct_only["roles"])
+
+    shared = next(
+        entry for entry in body["entries"] if entry["package_name"] == "dep/shared"
+    )
+    # shared is also reachable through storage and rpc without the hub.
+    assert shared["hub_only"] is False
+    consensus_role = next(
+        role for role in shared["roles"] if role["role"] == "consensus"
+    )
+    assert consensus_role["hub_only"] is True

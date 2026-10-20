@@ -1,6 +1,6 @@
 {
   "name": "geth",
-  "description": "Architectural zones of the go-ethereum node. A zone is a set of first-party Go packages ('path patterns'); every third-party dependency reachable by the import graph from those packages is a candidate for the zone's role. Patterns are glob-style and are matched against a first-party package's import path with the module prefix (github.com/ethereum/go-ethereum) removed. '*' may span '/', so 'core/state/*' covers the whole subtree.",
+  "description": "Index of per-release-layout architectural zone taxonomies for the go-ethereum node. A zone is a set of first-party Go packages ('path patterns') and a role; every third-party dependency reachable by the import graph from those packages becomes a candidate for the role. Zones differ between geth releases (packages move, split and are deleted), so each layout file is derived from a concrete release and is only applied to releases it was derived from. The 'roles' vocabulary is shared by every layout; a layout file supplies the 'zones' and the 'hub_packages' used for the hub-only analysis. 'applies_to_versions' is matched against the major.minor prefix of a release's version tag.",
   "roles": {
     "consensus": "Block production and validation: chain rules, EVM execution, state transition, fork choice and the beacon/engine boundary.",
     "p2p_networking": "Peer-to-peer transport and the wire protocols that exchange blocks, transactions and state between nodes.",
@@ -10,158 +10,22 @@
     "cli_tooling": "Command-line entry points and the build/test tooling shipped inside the repository.",
     "other": "Repository subsystems that are none of the above: account and key management, monitoring, serialization helpers and test support."
   },
-  "zones": [
+  "layouts": [
     {
-      "id": "consensus-engine",
-      "role": "consensus",
-      "rationale": "The consensus zone is the code that decides what a valid block is: the consensus engines, the EVM and state-transition code under core/state and core/vm, chain types and fork rules, the block builder (miner), and the engine API that a consensus client calls.",
-      "patterns": [
-        "consensus",
-        "consensus/*",
-        "core",
-        "core/state",
-        "core/state/*",
-        "core/vm",
-        "core/vm/*",
-        "core/types",
-        "core/types/*",
-        "core/forkid",
-        "core/tracing",
-        "core/stateless",
-        "core/filtermaps",
-        "core/overlay",
-        "core/beacon",
-        "core/asm",
-        "core/bloombits",
-        "beacon/*",
-        "miner",
-        "miner/*",
-        "eth/catalyst",
-        "params",
-        "params/*",
-        "les/catalyst"
-      ]
+      "id": "v1.17",
+      "file": "geth_zones_v1.17.json",
+      "applies_to_versions": ["1.17"],
+      "derived_from_scans": [5],
+      "source_release": "go-ethereum v1.17.6",
+      "notes": "Derived from the first-party packages actually present in scan 5 (v1.17.6); every pattern matches at least one real package in that layout. LES and the light client are gone; the transaction pool moved to core/txpool; core/state is treated as execution state."
     },
     {
-      "id": "storage",
-      "role": "storage",
-      "rationale": "The storage zone is where chain data lives: the key-value database backends (ethdb), the path/hash state databases (triedb), the Merkle trie, and the low-level database that core/rawdb exposes.",
-      "patterns": [
-        "ethdb",
-        "ethdb/*",
-        "triedb",
-        "triedb/*",
-        "trie",
-        "trie/*",
-        "core/rawdb",
-        "core/rawdb/*",
-        "core/history"
-      ]
-    },
-    {
-      "id": "p2p-network",
-      "role": "p2p_networking",
-      "rationale": "The networking zone covers the peer transport (p2p), the ETH/SNAP wire protocols and their block/transaction sync machinery, the transaction pool, and the light-client LES stack.",
-      "patterns": [
-        "p2p",
-        "p2p/*",
-        "eth",
-        "eth/downloader",
-        "eth/fetcher",
-        "eth/syncer",
-        "eth/txtracker",
-        "eth/protocols/*",
-        "core/txpool",
-        "core/txpool/*",
-        "les",
-        "les/*",
-        "light"
-      ]
-    },
-    {
-      "id": "rpc-surface",
-      "role": "rpc_surface",
-      "rationale": "The RPC zone is everything an operator or client can call from outside the node: the JSON-RPC server, GraphQL, the JS console and its runtime, the web3 exposed APIs, debug endpoints and the Go client libraries.",
-      "patterns": [
-        "rpc",
-        "internal/ethapi",
-        "internal/ethapi/*",
-        "graphql",
-        "graphql/*",
-        "ethclient",
-        "ethclient/*",
-        "internal/web3ext",
-        "internal/jsre",
-        "internal/jsre/*",
-        "console",
-        "console/*",
-        "internal/debug",
-        "eth/filters",
-        "eth/gasprice",
-        "eth/gasestimator"
-      ]
-    },
-    {
-      "id": "cryptography",
-      "role": "cryptography",
-      "rationale": "The cryptography zone is the set of primitive algorithm packages: hashing (keccak, blake2b), signature curves (secp256k1, secp256r1), pairing-friendly curves (bn256, bls12381), the KZG commitment bindings and ECIES.",
-      "patterns": [
-        "crypto",
-        "crypto/*"
-      ]
-    },
-    {
-      "id": "cli-tooling",
-      "role": "cli_tooling",
-      "rationale": "The CLI zone is the executables under cmd/ (geth, evm, devp2p, ...) plus the shared flags, build and testing helpers those commands depend on.",
-      "patterns": [
-        "cmd/*",
-        "internal/flags",
-        "internal/build",
-        "internal/cmdtest",
-        "internal/utesting",
-        "internal/guide",
-        "internal/version",
-        "internal/tablewriter",
-        "internal/testlog",
-        "internal/testrand",
-        "rlp/rlpgen"
-      ]
-    },
-    {
-      "id": "auxiliary",
-      "role": "other",
-      "rationale": "The auxiliary zone holds subsystems that are none of the six roles above, notably account and key management (accounts, signer), the node lifecycle container, monitoring and telemetry, serialization helpers (rlp), and test support.",
-      "patterns": [
-        "accounts",
-        "accounts/*",
-        "signer/*",
-        "node",
-        "mobile",
-        "contracts/*",
-        "event",
-        "log",
-        "metrics",
-        "metrics/*",
-        "common",
-        "common/*",
-        "internal/telemetry",
-        "internal/telemetry/*",
-        "internal/blocktest",
-        "internal/download",
-        "internal/era",
-        "internal/era/*",
-        "internal/memlimit",
-        "internal/reexec",
-        "internal/shutdowncheck",
-        "internal/syncx",
-        "rlp",
-        "rlp/internal/*",
-        "tests",
-        "tests/*",
-        "ethstats",
-        "version"
-      ]
+      "id": "v1.10",
+      "file": "geth_zones_v1.10.json",
+      "applies_to_versions": ["1.10"],
+      "derived_from_scans": [7],
+      "source_release": "go-ethereum v1.10.26",
+      "notes": "Derived from the first-party packages actually present in scan 7 (v1.10.26); every pattern matches at least one real package in that layout. LES and the light client are present, triedb/trie subtrees do not exist yet, and the transaction pool has no separate core/txpool package."
     }
   ]
 }

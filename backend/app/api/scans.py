@@ -466,6 +466,13 @@ def list_exposure(
             status_code=404, detail=f"Scan with id {scan_id} not found"
         )
 
+    state = structure.structure_state(scan)
+    hub_only_pairs = {
+        (int(pair[0]), str(pair[1]))
+        for pair in (state.get("hub_only") or [])
+        if isinstance(pair, (list, tuple)) and len(pair) == 2
+    }
+
     rows = (
         db.query(
             DependencyRoleAssignment.dependency_version_id,
@@ -530,8 +537,13 @@ def list_exposure(
     entries: list[DependencyExposure] = []
     for entry in grouped.values():
         role_exposures = entry["roles"]  # type: ignore[assignment]
+        dependency_version_id = entry["dependency_version_id"]  # type: ignore[assignment]
         roles = [
-            RoleExposure(role=slug, exposure=exposure)
+            RoleExposure(
+                role=slug,
+                exposure=exposure,
+                hub_only=(dependency_version_id, slug) in hub_only_pairs,
+            )
             for slug, exposure in sorted(role_exposures.items())
         ]
         max_exposure = max((item.exposure for item in roles), default=0.0)
@@ -545,6 +557,7 @@ def list_exposure(
                 depth=entry["depth"],  # type: ignore[arg-type]
                 roles=roles,
                 max_exposure=max_exposure,
+                hub_only=bool(roles) and all(item.hub_only for item in roles),
             )
         )
 
@@ -555,7 +568,6 @@ def list_exposure(
     total = len(entries)
     direct_count = sum(1 for item in entries if item.is_direct)
 
-    state = structure.structure_state(scan)
     unreached = _unreached_dependencies(db, scan_id)
     return ExposureList(
         scan_id=scan_id,

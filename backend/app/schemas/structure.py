@@ -16,10 +16,15 @@ class RoleExposure(BaseModel):
 
     ``exposure`` is ``1 / import-distance`` from a package in that role's zone:
     1.0 means a first-party package of the zone imports the dependency directly.
+
+    ``hub_only`` is true when the dependency is reachable through this role
+    *only* by way of a hub package (``core``, ``cmd``, ``internal``,
+    ``internal/ethapi``): remove the hubs and this role can no longer reach it.
     """
 
     role: str
     exposure: float
+    hub_only: bool = False
 
 
 class DependencyExposure(BaseModel):
@@ -34,6 +39,8 @@ class DependencyExposure(BaseModel):
     roles: list[RoleExposure]
     # The largest per-role exposure: the closest any zone gets to the dependency.
     max_exposure: float
+    # True when every role that reaches the dependency does so only via a hub.
+    hub_only: bool = False
 
 
 class UnreachedDependency(BaseModel):
@@ -79,3 +86,11 @@ class StructureState(BaseModel):
     unreached: list[str] = []
     warnings: list[str] = []
     provenance: dict[str, Any] | None = None
+    layout: str | None = None
+    hub_only: list[list[Any]] = []
+    hub_only_dependencies: int | None = None
+    dead_patterns: dict[str, list[str]] = {}
+    first_party_packages: int | None = None
+    first_party_seeded: int | None = None
+    first_party_unmatched: list[str] = []
+    coverage_percent: float | None = None

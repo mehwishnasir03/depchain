@@ -11,10 +11,16 @@ It works from two inputs:
    -json ./...`` stream the depth step already uses. That stream is the real
    import graph: every first-party package, its imports, and which module each
    dependency package belongs to.
-2. A taxonomy file, ``app/taxonomy/geth_zones.json``, that declares the node's
-   architectural *zones* (consensus engine, storage, p2p network, RPC surface,
-   cryptography, CLI tooling and a catch-all auxiliary) and, for each, a set of
-   glob-style patterns over first-party package paths plus the role it maps to.
+2. A taxonomy. ``app/taxonomy/geth_zones.json`` is an *index* that shares one
+   role vocabulary across several **layouts**, one per release line. Each layout
+   file declares the node's architectural *zones* for that release (consensus
+   engine, storage, p2p network, RPC surface, cryptography, CLI tooling and a
+   catch-all auxiliary) and, for each, a set of glob-style patterns over
+   first-party package paths plus the role it maps to. A layout is selected from
+   the release's version tag, so a v1.10 release is not judged with a v1.17
+   package list. Every layout also names its *hub packages*: the few first-party
+   packages (``core``, ``cmd``, ``internal``, ``internal/ethapi``) that seed
+   almost every zone, used to flag assignments that a hub alone provides.
 
 For each zone we run a breadth-first search over the import graph starting from
 all first-party packages that match the zone's patterns. ``distance`` is the
@@ -33,6 +39,13 @@ Zero would claim "reachable but with no exposure", which is false; "not reached"
 is unknown, not zero, so those dependencies are counted and named in the phase
 state instead.
 
+Two honesty checks sit beside the mapping. A **dead pattern** is a zone pattern
+that matches no first-party package in the release it is applied to; those are
+named in the phase state rather than silently ignored. A **(role, dependency)
+pair is flagged ``hub_only``** when it can only be reached through a layout's
+hub packages: the same walk is repeated with the hub seeds removed, and any pair
+that disappears was propped up by a hub, not by the zone's own surface.
+
 Like the SBOM and vulnerability steps, progress is recorded in
 ``scans.config_json['structure']`` and no new columns are needed. Re-running the
 step replaces this scan's assignments, so it is idempotent.
@@ -42,6 +55,7 @@ import fnmatch
 import hashlib
 import json
 import logging
+import re
 from collections import deque
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -55,6 +69,7 @@ from app.db.models import (
     DependencyRoleAssignment,
     DependencyVersion,
     FunctionalRole,
+    Release,
     ReleaseDependency,
     Scan,
 )
@@ -75,6 +90,14 @@ GO_ECOSYSTEM = "golang"
 # The method recorded on every assignment. One row is a single rule output, not
 # a probabilistic guess, so confidence stays NULL.
 METHOD_RULE = "rule"
+
+# First-party packages that no zone matches are named in the phase state, but
+# only up to this many, so a pathological release cannot bloat config_json.
+MAX_UNMATCHED_LISTED = 200
+
+# The version tag "v1.17.6" resolves to the layout key "1.17". A tag without a
+# major.minor pair cannot select a layout and is a clear error, not a guess.
+_VERSION_RE = re.compile(r"(\d+)\.(\d+)")
 
 STATUS_PENDING = "pending"
 STATUS_RUNNING = "running"
@@ -119,39 +142,52 @@ class ZoneSpec:
 
 @dataclass(frozen=True)
 class ZonesFile:
-    """A loaded zone taxonomy plus the hash that identifies its exact bytes."""
+    """A loaded zone taxonomy plus the hash that identifies its exact bytes.
+
+    ``path``/``sha256`` identify the *zones* document that was actually applied:
+    for a layout that is the layout file, for a self-contained taxonomy the same
+    file. When the zones came from an index, ``index_path``/``index_sha256``
+    record the index and ``layout`` is its id, so provenance names both.
+    """
 
     name: str
     path: Path
     sha256: str
     roles: dict[str, str]
     zones: tuple[ZoneSpec, ...]
+    hub_packages: tuple[str, ...] = ()
+    layout: str | None = None
+    index_path: Path | None = None
+    index_sha256: str | None = None
 
 
-def load_zones(path: Path | str | None = None) -> ZonesFile:
-    """Read and validate the zone taxonomy.
-
-    The file's own bytes are hashed so the phase state can record *which*
-    revision of the taxonomy produced a scan's assignments.
-    """
-    zones_path = Path(path) if path is not None else default_zones_path()
+def _read_document(path: Path) -> tuple[bytes, str, dict[str, Any]]:
+    """Read a taxonomy JSON file and return (bytes, sha256, parsed)."""
     try:
-        raw = zones_path.read_bytes()
+        raw = path.read_bytes()
     except OSError as exc:
-        raise StructureError(f"could not read the zones file {zones_path}: {exc}") from exc
+        raise StructureError(f"could not read the zones file {path}: {exc}") from exc
     sha256 = hashlib.sha256(raw).hexdigest()
     try:
         document = json.loads(raw.decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-        raise StructureError(f"the zones file {zones_path} is not valid JSON: {exc}") from exc
+        raise StructureError(f"the zones file {path} is not valid JSON: {exc}") from exc
+    if not isinstance(document, dict):
+        raise StructureError(f"the zones file {path} is not a JSON object")
+    return raw, sha256, document
 
+
+def _parse_roles(document: dict[str, Any], path: Path) -> dict[str, str]:
     roles = {
         str(slug): str(description)
         for slug, description in (document.get("roles") or {}).items()
     }
     if not roles:
-        raise StructureError("the zones file declares no roles")
+        raise StructureError(f"the zones file {path} declares no roles")
+    return roles
 
+
+def _parse_zones(document: dict[str, Any], roles: dict[str, str]) -> tuple[ZoneSpec, ...]:
     zones: list[ZoneSpec] = []
     for entry in document.get("zones") or []:
         zone_id = entry.get("id")
@@ -174,13 +210,137 @@ def load_zones(path: Path | str | None = None) -> ZonesFile:
         )
     if not zones:
         raise StructureError("the zones file declares no zones")
+    return tuple(zones)
+
+
+def version_key(version_tag: str | None) -> str | None:
+    """The ``major.minor`` layout key for a release tag, or ``None``.
+
+    ``v1.17.6`` -> ``1.17``. A tag that carries no major.minor pair (or no tag
+    at all) selects no layout; the caller decides whether that is fatal.
+    """
+    if not version_tag:
+        return None
+    match = _VERSION_RE.search(str(version_tag))
+    if match is None:
+        return None
+    return f"{match.group(1)}.{match.group(2)}"
+
+
+def _load_layout(
+    index_path: Path,
+    index_sha256: str,
+    document: dict[str, Any],
+    roles: dict[str, str],
+    version_tag: str | None,
+) -> ZonesFile:
+    """Resolve and load the layout an index selects for a release tag."""
+    layouts = [entry for entry in (document.get("layouts") or []) if isinstance(entry, dict)]
+    if not layouts:
+        raise StructureError(f"the zones index {index_path} declares no layouts")
+
+    wanted = version_key(version_tag)
+    if wanted is None:
+        if len(layouts) == 1:
+            chosen = layouts[0]
+        else:
+            known = ", ".join(
+                f"{entry.get('id')} ({', '.join(entry.get('applies_to_versions') or [])})"
+                for entry in layouts
+            )
+            raise StructureError(
+                "cannot choose a zone layout without a release version tag; "
+                f"the index offers: {known}"
+            )
+    else:
+        chosen_candidates = [
+            entry
+            for entry in layouts
+            if wanted in [str(v) for v in (entry.get("applies_to_versions") or [])]
+        ]
+        if not chosen_candidates:
+            known = ", ".join(
+                f"{entry.get('id')}->{', '.join(entry.get('applies_to_versions') or [])}"
+                for entry in layouts
+            )
+            raise StructureError(
+                f"no zone layout applies to release version {version_tag!r} "
+                f"(key {wanted!r}); known layouts: {known}"
+            )
+        if len(chosen_candidates) > 1:
+            raise StructureError(
+                f"release version {version_tag!r} matches more than one zone layout: "
+                + ", ".join(str(entry.get("id")) for entry in chosen_candidates)
+            )
+        chosen = chosen_candidates[0]
+
+    layout_id = chosen.get("id")
+    layout_file = chosen.get("file")
+    if not layout_id or not layout_file:
+        raise StructureError(f"a layout entry in {index_path} is missing id/file: {chosen!r}")
+
+    layout_path = (index_path.parent / str(layout_file)).resolve()
+    _, layout_sha256, layout_document = _read_document(layout_path)
+    zones = _parse_zones(layout_document, roles)
+    hubs = tuple(str(h) for h in (layout_document.get("hub_packages") or []))
 
     return ZonesFile(
-        name=str(document.get("name") or zones_path.stem),
-        path=zones_path,
-        sha256=sha256,
+        name=str(document.get("name") or index_path.stem),
+        path=layout_path,
+        sha256=layout_sha256,
         roles=roles,
-        zones=tuple(zones),
+        zones=zones,
+        hub_packages=hubs,
+        layout=str(layout_id),
+        index_path=index_path,
+        index_sha256=index_sha256,
+    )
+
+
+def load_zones(
+    path: Path | str | None = None, *, version_tag: str | None = None
+) -> ZonesFile:
+    """Read and validate the zone taxonomy, selecting a layout when indexed.
+
+    The default file is an *index*: it shares one role vocabulary and points at
+    per-release layout files. ``version_tag`` (a release version such as
+    ``v1.17.6``) selects the layout whose ``applies_to_versions`` contains its
+    ``major.minor``; without one a single-layout index is still usable and a
+    multi-layout index is an explicit error rather than a guess.
+
+    A **self-contained** document (one that declares ``zones`` directly) is
+    loaded as-is; that is the shape tests use and it keeps the loader backwards
+    compatible.
+
+    The applied document's own bytes are hashed so the phase state can record
+    *which* revision of the taxonomy produced a scan's assignments.
+    """
+    zones_path = Path(path) if path is not None else default_zones_path()
+    _, sha256, document = _read_document(zones_path)
+
+    roles = {
+        str(slug): str(description)
+        for slug, description in (document.get("roles") or {}).items()
+    }
+    if not roles:
+        raise StructureError("the zones file declares no roles")
+
+    if document.get("zones"):
+        zones = _parse_zones(document, roles)
+        return ZonesFile(
+            name=str(document.get("name") or zones_path.stem),
+            path=zones_path,
+            sha256=sha256,
+            roles=roles,
+            zones=zones,
+            hub_packages=tuple(str(h) for h in (document.get("hub_packages") or [])),
+        )
+
+    if document.get("layouts"):
+        return _load_layout(zones_path, sha256, document, roles, version_tag)
+
+    raise StructureError(
+        f"the zones file {zones_path} declares neither 'zones' nor 'layouts'"
     )
 
 
@@ -339,13 +499,69 @@ class ZoneSummary:
 
 @dataclass
 class Computation:
-    """The pure result of structure analysis, before it touches the database."""
+    """Assign each reachable dependency module to the roles that can reach it."""
 
     main_module: str
     assignments: list[Assignment] = field(default_factory=list)
     versions: dict[str, str | None] = field(default_factory=dict)
     zones: list[ZoneSummary] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
+    # (module_path, role) pairs reachable only through a layout's hub packages.
+    hub_only: set[tuple[str, str]] = field(default_factory=set)
+    # zone id -> patterns that matched no first-party package in this release.
+    dead_patterns: dict[str, list[str]] = field(default_factory=dict)
+    # Coverage of the first-party package inventory by the zones.
+    first_party_packages: int = 0
+    first_party_seeded: int = 0
+    first_party_unmatched: list[str] = field(default_factory=list)
+
+
+def _is_hub_package(relative: str, hubs: tuple[str, ...]) -> bool:
+    """A package is a hub seed when its path equals a hub or sits under it.
+
+    ``core`` and ``internal/ethapi`` are real packages; ``cmd`` and ``internal``
+    are directories, so prefix containment is what makes removing them
+    meaningful (dropping only the exact paths would be a no-op).
+    """
+    return any(relative == hub or relative.startswith(hub + "/") for hub in hubs)
+
+
+def _zone_seeds(graph: GoGraph, zone: ZoneSpec) -> list[str]:
+    return [
+        import_path
+        for import_path, relative in graph.main_relative.items()
+        if matches_any(relative, zone.patterns)
+    ]
+
+
+def _role_module_depths(
+    graph: GoGraph, zones: tuple[ZoneSpec, ...], seeds_by_zone: dict[str, list[str]]
+) -> tuple[dict[str, dict[str, int]], dict[str, dict[str, int]]]:
+    """Walk each zone once; collapse zones sharing a role by shortest distance.
+
+    Returns ``(role_depths, zone_module_depths)``. The first maps role -> module
+    path -> smallest import distance; the second keeps each zone's own module
+    distances so the per-zone summary can report how many modules it reached.
+    """
+    role_depths: dict[str, dict[str, int]] = {}
+    zone_module_depths: dict[str, dict[str, int]] = {}
+    for zone in zones:
+        depths = reachable_depths(graph, seeds_by_zone[zone.id])
+        module_depths: dict[str, int] = {}
+        for import_path, distance in depths.items():
+            package = graph.packages.get(import_path)
+            if package is None or package.is_main or not package.module_path:
+                continue
+            current = module_depths.get(package.module_path)
+            if current is None or distance < current:
+                module_depths[package.module_path] = distance
+        zone_module_depths[zone.id] = module_depths
+        seen = role_depths.setdefault(zone.role, {})
+        for module_path, distance in module_depths.items():
+            current = seen.get(module_path)
+            if current is None or distance < current:
+                seen[module_path] = distance
+    return role_depths, zone_module_depths
 
 
 def compute_structure(graph: GoGraph, zones_file: ZonesFile) -> Computation:
@@ -355,47 +571,86 @@ def compute_structure(graph: GoGraph, zones_file: ZonesFile) -> Computation:
     matches one of the zone's patterns. A breadth-first walk gives the distance
     to every package; the module's distance is the smallest over its packages.
     When two zones share a role the smaller distance (larger exposure) wins.
+
+    The walk is then repeated with the layout's hub seeds removed. Any
+    (module, role) that the full walk reaches but the hub-free walk does not is
+    recorded in ``hub_only``: it is reachable, but only through a hub package.
+
+    Patterns that match no package in this release are recorded per zone, and
+    the coverage of the first-party inventory is counted, so the phase state can
+    report the taxonomy's blind spots rather than hiding them.
     """
     computation = Computation(main_module=graph.main_module)
+    hubs = zones_file.hub_packages
 
-    # role -> module path -> smallest distance seen across every zone with it.
-    role_depths: dict[str, dict[str, int]] = {}
+    seeds_by_zone: dict[str, list[str]] = {}
+    relative_values = tuple(graph.main_relative.values())
+    for zone in zones_file.zones:
+        seeds = _zone_seeds(graph, zone)
+        seeds_by_zone[zone.id] = seeds
+        dead = [
+            pattern
+            for pattern in zone.patterns
+            if not any(matches_any(relative, (pattern,)) for relative in relative_values)
+        ]
+        if dead:
+            computation.dead_patterns[zone.id] = dead
+
+    role_depths, zone_module_depths = _role_module_depths(
+        graph, zones_file.zones, seeds_by_zone
+    )
+
+    # The same walk with hub seeds removed: only their zone membership is
+    # dropped, they stay traversable, so a dependency still reached by another
+    # seed of the same role is not falsely called hub-only.
+    hub_free_seeds = {
+        zone.id: [
+            seed
+            for seed in seeds_by_zone[zone.id]
+            if not _is_hub_package(graph.main_relative.get(seed, seed), hubs)
+        ]
+        for zone in zones_file.zones
+    }
+    role_depths_hub_free, _ = _role_module_depths(
+        graph, zones_file.zones, hub_free_seeds
+    )
+    computation.hub_only = {
+        (module_path, role)
+        for role, modules in role_depths.items()
+        for module_path in modules
+        if module_path not in role_depths_hub_free.get(role, {})
+    }
+
+    # Coverage of the package inventory, reported honestly including the
+    # unmatched names (capped so a large release cannot bloat the state).
+    matched: set[str] = set()
+    for zone in zones_file.zones:
+        matched.update(graph.main_relative[seed] for seed in seeds_by_zone[zone.id])
+    computation.first_party_packages = len(relative_values)
+    computation.first_party_seeded = len(matched)
+    computation.first_party_unmatched = sorted(set(relative_values) - matched)[
+        :MAX_UNMATCHED_LISTED
+    ]
 
     for zone in zones_file.zones:
-        seeds = [
-            import_path
-            for import_path, relative in graph.main_relative.items()
-            if matches_any(relative, zone.patterns)
-        ]
-        depths = reachable_depths(graph, seeds)
-
-        module_depths: dict[str, int] = {}
-        for import_path, distance in depths.items():
-            package = graph.packages.get(import_path)
-            if package is None or package.is_main or not package.module_path:
-                continue
-            current = module_depths.get(package.module_path)
-            if current is None or distance < current:
-                module_depths[package.module_path] = distance
-
-        seen = role_depths.setdefault(zone.role, {})
-        for module_path, distance in module_depths.items():
-            current = seen.get(module_path)
-            if current is None or distance < current:
-                seen[module_path] = distance
-
+        seeds = seeds_by_zone[zone.id]
         computation.zones.append(
             ZoneSummary(
                 id=zone.id,
                 role=zone.role,
                 seed_packages=len(seeds),
-                reached_modules=len(module_depths),
+                reached_modules=len(zone_module_depths[zone.id]),
             )
         )
         if not seeds:
             computation.warnings.append(
                 f"zone '{zone.id}' matched no first-party package in this "
                 "release; it contributes no assignments"
+            )
+        if zone.id in computation.dead_patterns:
+            computation.warnings.append(
+                f"zone '{zone.id}' has pattern(s) matching no first-party "
+                f"package: {', '.join(computation.dead_patterns[zone.id])}"
             )
 
     for role in sorted(role_depths):
@@ -433,6 +688,14 @@ class StructureResult:
     unreached_truncated: bool = False
     provenance: dict[str, Any] = field(default_factory=dict)
     warnings: list[str] = field(default_factory=list)
+    # [dependency_version_id, role] pairs reachable only through a hub package.
+    hub_only: list[list[Any]] = field(default_factory=list)
+    hub_only_dependencies: int = 0
+    dead_patterns: dict[str, list[str]] = field(default_factory=dict)
+    first_party_packages: int = 0
+    first_party_seeded: int = 0
+    first_party_unmatched: list[str] = field(default_factory=list)
+    coverage_percent: float | None = None
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -446,6 +709,13 @@ class StructureResult:
             "unreached": list(self.unreached),
             "unreached_truncated": self.unreached_truncated,
             "unreached_reason": NOT_REACHED_REASON,
+            "hub_only": list(self.hub_only),
+            "hub_only_dependencies": self.hub_only_dependencies,
+            "dead_patterns": {k: list(v) for k, v in self.dead_patterns.items()},
+            "first_party_packages": self.first_party_packages,
+            "first_party_seeded": self.first_party_seeded,
+            "first_party_unmatched": list(self.first_party_unmatched),
+            "coverage_percent": self.coverage_percent,
             "provenance": dict(self.provenance),
             "warnings": list(self.warnings),
         }
@@ -574,7 +844,12 @@ def assign_structure(
     _record_state(db, scan, STATUS_RUNNING)
 
     try:
-        zones = zones_file if zones_file is not None else load_zones()
+        if zones_file is not None:
+            zones = zones_file
+        else:
+            release = db.get(Release, scan.release_id)
+            version_tag = getattr(release, "version_tag", None)
+            zones = load_zones(version_tag=version_tag)
     except StructureError as exc:
         _record_state(db, scan, STATUS_FAILED, failure_reason=str(exc))
         return None
@@ -630,9 +905,16 @@ def _persist(
     scan_id = scan.id
     result = StructureResult()
     result.provenance = {
-        "zones_file": zones_file.path.name,
+        # The file the caller names is the index; the file actually applied is
+        # the layout. Both are recorded so provenance is unambiguous.
+        "zones_file": (zones_file.index_path or zones_file.path).name,
         "zones_sha256": zones_file.sha256,
         "zones_name": zones_file.name,
+        "layout": zones_file.layout,
+        "layout_file": zones_file.path.name,
+        "layout_sha256": zones_file.sha256,
+        "index_sha256": zones_file.index_sha256,
+        "hub_packages": list(zones_file.hub_packages),
         "main_module": graph.main_module,
         "go_packages": len(graph.packages),
         "go_main_packages": len(graph.main_relative),
@@ -696,6 +978,35 @@ def _persist(
     result.assignments = rows
     result.reached_dependencies = len(matched_ids)
     result.roles_used = len(roles_used)
+
+    # hub_only pairs are the same (module, role) pairs the walk flagged, kept
+    # only when they were actually stored as an assignment (a pair for an
+    # uncatalogued or unknown-role module has no row to annotate).
+    hub_only_rows: list[list[Any]] = []
+    hub_only_deps: set[int] = set()
+    for module_path, role in sorted(computation.hub_only):
+        dependency_version_id = golang_id_by_name.get(module_path)
+        if dependency_version_id is None or dependency_version_id not in matched_ids:
+            continue
+        if role_ids.get(role) is None:
+            continue
+        hub_only_rows.append([dependency_version_id, role])
+        hub_only_deps.add(dependency_version_id)
+    result.hub_only = hub_only_rows
+    result.hub_only_dependencies = len(hub_only_deps)
+
+    result.dead_patterns = computation.dead_patterns
+    result.first_party_packages = computation.first_party_packages
+    result.first_party_seeded = computation.first_party_seeded
+    result.first_party_unmatched = computation.first_party_unmatched
+    result.coverage_percent = (
+        round(
+            100.0 * computation.first_party_seeded / computation.first_party_packages,
+            1,
+        )
+        if computation.first_party_packages
+        else None
+    )
 
     for dependency_version_id, ecosystem, package_name, version in dependencies:
         if dependency_version_id in matched_ids:
