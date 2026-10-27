@@ -62,8 +62,9 @@
         "eth/txtracker",
         "eth/protocols/*",
         "core/txpool",
-        "core/txpool/*"
-      ]
+        "les"
+      ],
+      "exclude_patterns": []
     },
     {
       "id": "rpc-surface",
@@ -88,7 +89,8 @@
         "eth/gasestimator",
         "eth/tracers",
         "eth/tracers/*"
-      ]
+      ],
+      "exclude_patterns": []
     },
     {
       "id": "cryptography",
@@ -149,6 +151,9 @@
         "rlp/internal/*",
         "tests",
         "tests/*"
+      ],
+      "exclude_patterns": [
+        "tests/fuzzers/*"
       ]
     }
   ]

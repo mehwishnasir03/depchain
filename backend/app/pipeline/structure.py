@@ -138,6 +138,7 @@ class ZoneSpec:
     role: str
     rationale: str
     patterns: tuple[str, ...]
+    exclude_patterns: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -200,12 +201,23 @@ def _parse_zones(document: dict[str, Any], roles: dict[str, str]) -> tuple[ZoneS
                 f"zone {zone_id!r} uses unknown role {role!r}; known roles: "
                 f"{', '.join(sorted(roles))}"
             )
+        exclude_patterns = entry.get("exclude_patterns") or []
+        if exclude_patterns and not isinstance(exclude_patterns, list):
+            raise StructureError(
+                f"zone {zone_id!r} has non-list exclude_patterns: {exclude_patterns!r}"
+            )
+        for ep in exclude_patterns:
+            if not isinstance(ep, str):
+                raise StructureError(
+                    f"zone {zone_id!r} has non-string exclude_pattern: {ep!r}"
+                )
         zones.append(
             ZoneSpec(
                 id=str(zone_id),
                 role=str(role),
                 rationale=str(entry.get("rationale") or ""),
                 patterns=tuple(str(p) for p in patterns),
+                exclude_patterns=tuple(str(p) for p in exclude_patterns),
             )
         )
     if not zones:
@@ -497,7 +509,7 @@ class ZoneSummary:
     reached_modules: int
 
 
-@dataclass
+@ dataclass
 class Computation:
     """Assign each reachable dependency module to the roles that can reach it."""
 
@@ -510,6 +522,8 @@ class Computation:
     hub_only: set[tuple[str, str]] = field(default_factory=set)
     # zone id -> patterns that matched no first-party package in this release.
     dead_patterns: dict[str, list[str]] = field(default_factory=dict)
+    dead_excludes: dict[str, list[str]] = field(default_factory=dict)
+    excluded_counts: dict[str, int] = field(default_factory=dict)
     # Coverage of the first-party package inventory by the zones.
     first_party_packages: int = 0
     first_party_seeded: int = 0
@@ -531,6 +545,7 @@ def _zone_seeds(graph: GoGraph, zone: ZoneSpec) -> list[str]:
         import_path
         for import_path, relative in graph.main_relative.items()
         if matches_any(relative, zone.patterns)
+        and not matches_any(relative, zone.exclude_patterns)
     ]
 
 
@@ -595,6 +610,23 @@ def compute_structure(graph: GoGraph, zones_file: ZonesFile) -> Computation:
         ]
         if dead:
             computation.dead_patterns[zone.id] = dead
+        # report excludes that match nothing, and count excluded packages
+        if zone.exclude_patterns:
+            dead_ex = [
+                ep
+                for ep in zone.exclude_patterns
+                if not any(matches_any(relative, (ep,)) for relative in relative_values)
+            ]
+            if dead_ex:
+                computation.dead_excludes[zone.id] = dead_ex
+            # count how many packages would be excluded by this zone
+            excluded = 0
+            for relative in relative_values:
+                if matches_any(relative, zone.exclude_patterns):
+                    excluded += 1
+            computation.excluded_counts[zone.id] = excluded
+        else:
+            computation.excluded_counts[zone.id] = 0
 
     role_depths, zone_module_depths = _role_module_depths(
         graph, zones_file.zones, seeds_by_zone
@@ -652,9 +684,16 @@ def compute_structure(graph: GoGraph, zones_file: ZonesFile) -> Computation:
                 f"zone '{zone.id}' has pattern(s) matching no first-party "
                 f"package: {', '.join(computation.dead_patterns[zone.id])}"
             )
+        if zone.id in computation.dead_excludes:
+            computation.warnings.append(
+                f"zone '{zone.id}' has exclude_pattern(s) matching no first-party "
+                f"package: {', '.join(computation.dead_excludes[zone.id])}"
+            )
 
     for role in sorted(role_depths):
         for module_path, distance in sorted(role_depths[role].items()):
+            if distance == 0:
+                continue
             computation.assignments.append(
                 Assignment(
                     module_path=module_path,
@@ -692,6 +731,8 @@ class StructureResult:
     hub_only: list[list[Any]] = field(default_factory=list)
     hub_only_dependencies: int = 0
     dead_patterns: dict[str, list[str]] = field(default_factory=dict)
+    dead_excludes: dict[str, list[str]] = field(default_factory=dict)
+    excluded_counts: dict[str, int] = field(default_factory=dict)
     first_party_packages: int = 0
     first_party_seeded: int = 0
     first_party_unmatched: list[str] = field(default_factory=list)
@@ -712,6 +753,8 @@ class StructureResult:
             "hub_only": list(self.hub_only),
             "hub_only_dependencies": self.hub_only_dependencies,
             "dead_patterns": {k: list(v) for k, v in self.dead_patterns.items()},
+            "dead_excludes": {k: list(v) for k, v in self.dead_excludes.items()},
+            "excluded_counts": {k: int(v) for k, v in self.excluded_counts.items()},
             "first_party_packages": self.first_party_packages,
             "first_party_seeded": self.first_party_seeded,
             "first_party_unmatched": list(self.first_party_unmatched),
@@ -996,6 +1039,8 @@ def _persist(
     result.hub_only_dependencies = len(hub_only_deps)
 
     result.dead_patterns = computation.dead_patterns
+    result.dead_excludes = computation.dead_excludes
+    result.excluded_counts = computation.excluded_counts
     result.first_party_packages = computation.first_party_packages
     result.first_party_seeded = computation.first_party_seeded
     result.first_party_unmatched = computation.first_party_unmatched

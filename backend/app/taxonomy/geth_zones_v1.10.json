@@ -51,8 +51,11 @@
         "eth/fetcher",
         "eth/protocols/*",
         "les",
-        "les/*",
-        "light"
+        "core/txpool"
+      ],
+      "exclude_patterns": [
+        "p2p/simulations",
+        "p2p/simulations/*"
       ]
     },
     {
@@ -75,7 +78,8 @@
         "eth/gasprice",
         "eth/tracers",
         "eth/tracers/*"
-      ]
+      ],
+      "exclude_patterns": []
     },
     {
       "id": "cryptography",
@@ -126,6 +130,9 @@
         "rlp/internal/*",
         "tests",
         "tests/*"
+      ],
+      "exclude_patterns": [
+        "tests/fuzzers/*"
       ]
     }
   ]

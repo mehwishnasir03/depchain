@@ -90,6 +90,8 @@ class StructureState(BaseModel):
     hub_only: list[list[Any]] = []
     hub_only_dependencies: int | None = None
     dead_patterns: dict[str, list[str]] = {}
+    dead_excludes: dict[str, list[str]] = {}
+    excluded_counts: dict[str, int] = {}
     first_party_packages: int | None = None
     first_party_seeded: int | None = None
     first_party_unmatched: list[str] = []

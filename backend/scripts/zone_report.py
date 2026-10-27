@@ -132,6 +132,7 @@ def _zone_seeds(
             import_path
             for import_path, relative in graph.main_relative.items()
             if structure.matches_any(relative, zone.patterns)
+            and not structure.matches_any(relative, getattr(zone, "exclude_patterns", ()))
             and not (drop_hubs and _is_hub_seed(relative, hubs))
         ]
         seeds_by_zone[zone.id] = seeds
@@ -439,6 +440,24 @@ def report_findings(
         print(f"\n   {module}@{entry['version']}  [{entry['ecosystem']}]")
         print(f"      advisories: {advisories}")
         print(f"      {mapping}")
+    # count changes
+    changed = 0
+    for dep_id, entry in by_dep.items():
+        module = entry["package_name"]
+        if entry["ecosystem"] != structure.GO_ECOSYSTEM:
+            continue
+        if module not in base:
+            continue
+        if module not in hub:
+            changed += 1
+            continue
+        if set(base[module].keys()) != set(hub[module].keys()):
+            changed += 1
+            continue
+        if abs(max(base[module].values()) - max(hub[module].values())) > 1e-12:
+            changed += 1
+            continue
+    print(f"\n   dependencies whose max exposure or role set changed (hub removal): {changed}")
 
 
 # --- section 8: stored hub-only pairs --------------------------------------
