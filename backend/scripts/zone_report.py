@@ -125,18 +125,7 @@ def _zone_seeds(
     drop_hubs: bool = False,
 ) -> dict[str, list[str]]:
     """zone id -> first-party import paths that seed it."""
-    hubs = zones_file.hub_packages
-    seeds_by_zone: dict[str, list[str]] = {}
-    for zone in zones_file.zones:
-        seeds = [
-            import_path
-            for import_path, relative in graph.main_relative.items()
-            if structure.matches_any(relative, zone.patterns)
-            and not structure.matches_any(relative, getattr(zone, "exclude_patterns", ()))
-            and not (drop_hubs and _is_hub_seed(relative, hubs))
-        ]
-        seeds_by_zone[zone.id] = seeds
-    return seeds_by_zone
+    return structure.zone_seeds(graph, zones_file, drop_hubs=drop_hubs)
 
 
 def _role_depths(
@@ -549,6 +538,15 @@ def report_scan(
         print("      sections 1-3, 6, 8 and 9 need the graph and are skipped.")
     else:
         report_coverage(graph, zones_file)
+        # seeds per zone comparison
+        seeds = structure.zone_seeds(graph, zones_file)
+        stored_zones = {z['id']: z for z in state.get('zones', [])}
+        print("\n-- Seeds per zone (computed now vs stored) --")
+        for zone in zones_file.zones:
+            now = len(seeds.get(zone.id, []))
+            stored = stored_zones.get(zone.id, {}).get('seed_packages')
+            marker = "OK" if stored == now else "DIFF"
+            print(f"   {zone.id:18s} now={now:3d} stored={stored} {marker}")
 
     stored = report_stored(db, scan.id)
     modules_by_dep_id = _golang_modules_by_dep_id(db, scan.id)

@@ -524,6 +524,7 @@ class Computation:
     dead_patterns: dict[str, list[str]] = field(default_factory=dict)
     dead_excludes: dict[str, list[str]] = field(default_factory=dict)
     excluded_counts: dict[str, int] = field(default_factory=dict)
+    harness_excluded: int = 0
     # Coverage of the first-party package inventory by the zones.
     first_party_packages: int = 0
     first_party_seeded: int = 0
@@ -547,6 +548,24 @@ def _zone_seeds(graph: GoGraph, zone: ZoneSpec) -> list[str]:
         if matches_any(relative, zone.patterns)
         and not matches_any(relative, zone.exclude_patterns)
     ]
+
+
+def zone_seeds(
+    graph: GoGraph, zones_file: ZonesFile, *, drop_hubs: bool = False
+) -> dict[str, list[str]]:
+    """zone id -> first-party import paths that seed it (public, used by report)."""
+    hubs = zones_file.hub_packages
+    seeds_by_zone: dict[str, list[str]] = {}
+    for zone in zones_file.zones:
+        seeds = [
+            import_path
+            for import_path, relative in graph.main_relative.items()
+            if matches_any(relative, zone.patterns)
+            and not matches_any(relative, zone.exclude_patterns)
+            and not (drop_hubs and _is_hub_package(relative, hubs))
+        ]
+        seeds_by_zone[zone.id] = seeds
+    return seeds_by_zone
 
 
 def _role_module_depths(
@@ -598,11 +617,10 @@ def compute_structure(graph: GoGraph, zones_file: ZonesFile) -> Computation:
     computation = Computation(main_module=graph.main_module)
     hubs = zones_file.hub_packages
 
-    seeds_by_zone: dict[str, list[str]] = {}
+    seeds_by_zone = zone_seeds(graph, zones_file, drop_hubs=False)
     relative_values = tuple(graph.main_relative.values())
     for zone in zones_file.zones:
-        seeds = _zone_seeds(graph, zone)
-        seeds_by_zone[zone.id] = seeds
+        seeds = seeds_by_zone[zone.id]
         dead = [
             pattern
             for pattern in zone.patterns
@@ -635,14 +653,7 @@ def compute_structure(graph: GoGraph, zones_file: ZonesFile) -> Computation:
     # The same walk with hub seeds removed: only their zone membership is
     # dropped, they stay traversable, so a dependency still reached by another
     # seed of the same role is not falsely called hub-only.
-    hub_free_seeds = {
-        zone.id: [
-            seed
-            for seed in seeds_by_zone[zone.id]
-            if not _is_hub_package(graph.main_relative.get(seed, seed), hubs)
-        ]
-        for zone in zones_file.zones
-    }
+    hub_free_seeds = zone_seeds(graph, zones_file, drop_hubs=True)
     role_depths_hub_free, _ = _role_module_depths(
         graph, zones_file.zones, hub_free_seeds
     )
@@ -660,6 +671,15 @@ def compute_structure(graph: GoGraph, zones_file: ZonesFile) -> Computation:
         matched.update(graph.main_relative[seed] for seed in seeds_by_zone[zone.id])
     computation.first_party_packages = len(relative_values)
     computation.first_party_seeded = len(matched)
+    # harness_excluded: excluded by some zone's exclude_patterns AND not seeded by any zone
+    excluded_any = set()
+    for zone in zones_file.zones:
+        if zone.exclude_patterns:
+            for relative in relative_values:
+                if matches_any(relative, zone.exclude_patterns):
+                    excluded_any.add(relative)
+    harness_excluded = len(excluded_any - matched)
+    computation.harness_excluded = harness_excluded
     computation.first_party_unmatched = sorted(set(relative_values) - matched)[
         :MAX_UNMATCHED_LISTED
     ]
@@ -733,10 +753,12 @@ class StructureResult:
     dead_patterns: dict[str, list[str]] = field(default_factory=dict)
     dead_excludes: dict[str, list[str]] = field(default_factory=dict)
     excluded_counts: dict[str, int] = field(default_factory=dict)
+    harness_excluded: int = 0
     first_party_packages: int = 0
     first_party_seeded: int = 0
     first_party_unmatched: list[str] = field(default_factory=list)
     coverage_percent: float | None = None
+    coverage_excluding_harness_percent: float | None = None
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -755,10 +777,12 @@ class StructureResult:
             "dead_patterns": {k: list(v) for k, v in self.dead_patterns.items()},
             "dead_excludes": {k: list(v) for k, v in self.dead_excludes.items()},
             "excluded_counts": {k: int(v) for k, v in self.excluded_counts.items()},
+            "harness_excluded": self.harness_excluded,
             "first_party_packages": self.first_party_packages,
             "first_party_seeded": self.first_party_seeded,
             "first_party_unmatched": list(self.first_party_unmatched),
             "coverage_percent": self.coverage_percent,
+            "coverage_excluding_harness_percent": self.coverage_excluding_harness_percent,
             "provenance": dict(self.provenance),
             "warnings": list(self.warnings),
         }
@@ -1041,6 +1065,7 @@ def _persist(
     result.dead_patterns = computation.dead_patterns
     result.dead_excludes = computation.dead_excludes
     result.excluded_counts = computation.excluded_counts
+    result.harness_excluded = computation.harness_excluded
     result.first_party_packages = computation.first_party_packages
     result.first_party_seeded = computation.first_party_seeded
     result.first_party_unmatched = computation.first_party_unmatched
@@ -1051,6 +1076,12 @@ def _persist(
         )
         if computation.first_party_packages
         else None
+    )
+    effective = computation.first_party_packages - computation.harness_excluded
+    result.coverage_excluding_harness_percent = (
+        round(100.0 * computation.first_party_seeded / effective, 1)
+        if effective > 0
+        else result.coverage_percent
     )
 
     for dependency_version_id, ecosystem, package_name, version in dependencies:

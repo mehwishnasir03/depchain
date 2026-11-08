@@ -1,9 +1,16 @@
 {
   "layout": "v1.10",
   "source_release": "go-ethereum v1.10.26",
-  "derived_from_scans": [7],
+  "derived_from_scans": [
+    7
+  ],
   "description": "Architectural zones of go-ethereum v1.10.x, derived from the first-party package inventory of v1.10.26. Patterns are glob-style and are matched against a first-party package's import path with the module prefix (github.com/ethereum/go-ethereum) removed. '*' may span '/', so 'les/*' covers the whole LES subtree. Every pattern below matches at least one package that exists in this release. This layout keeps LES and the light client; it has no triedb subtree and no separate core/txpool package.",
-  "hub_packages": ["core", "cmd", "internal", "internal/ethapi"],
+  "hub_packages": [
+    "core",
+    "cmd",
+    "internal",
+    "internal/ethapi"
+  ],
   "zones": [
     {
       "id": "consensus-engine",
@@ -51,7 +58,8 @@
         "eth/fetcher",
         "eth/protocols/*",
         "les",
-        "core/txpool"
+        "les/*",
+        "light"
       ],
       "exclude_patterns": [
         "p2p/simulations",
@@ -79,7 +87,9 @@
         "eth/tracers",
         "eth/tracers/*"
       ],
-      "exclude_patterns": []
+      "exclude_patterns": [
+        "eth/tracers/internal/tracetest"
+      ]
     },
     {
       "id": "cryptography",

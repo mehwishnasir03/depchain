@@ -92,7 +92,9 @@ class StructureState(BaseModel):
     dead_patterns: dict[str, list[str]] = {}
     dead_excludes: dict[str, list[str]] = {}
     excluded_counts: dict[str, int] = {}
+    harness_excluded: int | None = None
     first_party_packages: int | None = None
     first_party_seeded: int | None = None
     first_party_unmatched: list[str] = []
     coverage_percent: float | None = None
+    coverage_excluding_harness_percent: float | None = None

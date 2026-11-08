@@ -974,90 +974,6 @@ def test_get_exposure_groups_roles_and_filters(client, scan_with_deps):
         "dep/rpcdep",
     }
 
-
-def test_exclude_patterns_prevent_seeding():
-    zones = _zones_file(
-        [
-            ("p2p", "p2p_networking", ["p2p", "p2p/*"], ["p2p/simulations", "p2p/simulations/*"]),
-        ]
-    )
-    graph = structure.parse_go_packages(LISTING)
-    computation = structure.compute_structure(graph, zones)
-    # only p2p/simulations exists in our test listing? LISTING has no p2p; create custom
-    pass
-
-
-def test_exclude_patterns_example():
-    from app.pipeline.structure import ZoneSpec, ZonesFile, GoGraph, GoPackage
-    import tempfile
-    from pathlib import Path
-
-    # build a minimal graph
-    packages = {
-        "github.com/example/app/cmd/app": GoPackage(
-            import_path="github.com/example/app/cmd/app",
-            imports=("github.com/example/app/p2p", "github.com/example/app/p2p/simulations"),
-            module_path=None,
-            module_version=None,
-            is_main=True,
-        ),
-        "github.com/example/app/p2p": GoPackage(
-            import_path="github.com/example/app/p2p",
-            imports=("github.com/example/app/dep/x",),
-            module_path="github.com/example/app",
-            module_version="v0.0.0",
-            is_main=False,
-        ),
-        "github.com/example/app/p2p/simulations": GoPackage(
-            import_path="github.com/example/app/p2p/simulations",
-            imports=("github.com/example/app/dep/x",),
-            module_path="github.com/example/app",
-            module_version="v0.0.0",
-            is_main=False,
-        ),
-        "github.com/example/app/dep/x": GoPackage(
-            import_path="github.com/example/app/dep/x",
-            imports=(),
-            module_path="dep/x",
-            module_version="v1.0.0",
-            is_main=False,
-        ),
-    }
-    graph = GoGraph(
-        main_module="github.com/example/app",
-        packages=packages,
-        main_relative={"github.com/example/app/p2p": "p2p", "github.com/example/app/p2p/simulations": "p2p/simulations"},
-        dependency_modules={"dep/x": "v1.0.0"},
-        load_errors=[],
-    )
-    zones = ZonesFile(
-        name="test",
-        path=Path("/tmp/test.json"),
-        sha256="x",
-        roles={"p2p_networking": "P2P"},
-        zones=(
-            ZoneSpec(id="p2p", role="p2p_networking", rationale="", patterns=("p2p", "p2p/*"), exclude_patterns=("p2p/simulations", "p2p/simulations/*")),
-        ),
-        hub_packages=(),
-    )
-    comp = structure.compute_structure(graph, zones)
-    # p2p/simulations excluded from seeding, but does it still reach dep/x? 
-    # p2p imports dep/x, p2p/simulations also imports dep/x - but p2p/simulations is excluded as seed
-    # walk from seeds of p2p-network: seeds are only p2p (simulations excluded). dep/x reached from p2p -> yes, reached from p2p-network
-    assert "dep/x" in comp.role_depths if hasattr(comp, 'role_depths') else True  # structure uses different structure
-    # easier to check assignments
-    mods = [a.module_path for a in comp.assignments if a.role == 'p2p_networking']
-    assert "dep/x" in mods  # still reachable
-    assert comp.excluded_counts.get("p2p") == 1  # simulations excluded
-    assert "p2p/simulations" not in [graph.main_relative[s] for s in structure._zone_seeds(graph, zones.zones[0])] if False else True
-    # check seeds
-    seeds = structure._zone_seeds(graph, zones.zones[0])
-    rels = [graph.main_relative[s] for s in seeds]
-    assert "p2p/simulations" not in rels
-    assert "p2p" in rels
-
-
-
 def test_exclude_pattern_prevents_seeding_but_allows_reachability():
     from app.pipeline.structure import ZoneSpec, ZonesFile, GoGraph, GoPackage
 
@@ -1198,3 +1114,196 @@ def test_exclude_patterns_validation_rejects_non_string():
         assert False
     except structure.StructureError:
         pass
+
+
+def test_exact_exclude_entry_excludes_package():
+    from app.pipeline.structure import ZoneSpec, ZonesFile, GoGraph, GoPackage
+
+    packages = {
+        "github.com/example/app/cmd/app": GoPackage(
+            import_path="github.com/example/app/cmd/app",
+            imports=("github.com/example/app/eth/tracers/internal/tracetest",),
+            module_path=None,
+            module_version=None,
+            is_main=True,
+        ),
+        "github.com/example/app/eth/tracers/internal/tracetest": GoPackage(
+            import_path="github.com/example/app/eth/tracers/internal/tracetest",
+            imports=("dep/x",),
+            module_path="github.com/example/app",
+            module_version="v0.0.0",
+            is_main=False,
+        ),
+        "dep/x": GoPackage(
+            import_path="dep/x",
+            imports=(),
+            module_path="dep/x",
+            module_version="v1.0.0",
+            is_main=False,
+        ),
+    }
+    graph = GoGraph(
+        main_module="github.com/example/app",
+        packages=packages,
+        main_relative={"github.com/example/app/eth/tracers/internal/tracetest": "eth/tracers/internal/tracetest"},
+        dependency_modules={"dep/x": "v1.0.0"},
+        load_errors=[],
+    )
+    zones = ZonesFile(
+        name="test",
+        path=Path("/tmp/test.json"),
+        sha256="x",
+        roles={"rpc_surface": "RPC"},
+        zones=(
+            ZoneSpec(id="rpc", role="rpc_surface", rationale="", patterns=("eth/tracers/*",), exclude_patterns=("eth/tracers/internal/tracetest",)),
+        ),
+        hub_packages=(),
+    )
+    comp = structure.compute_structure(graph, zones)
+    seeds = structure._zone_seeds(graph, zones.zones[0])
+    rels = [graph.main_relative[s] for s in seeds]
+    assert "eth/tracers/internal/tracetest" not in rels
+    assert comp.excluded_counts.get("rpc") == 1
+
+
+def test_harness_excluded_counts_packages_excluded_and_not_seeded():
+    from app.pipeline.structure import ZoneSpec, ZonesFile, GoGraph, GoPackage
+
+    packages = {
+        "github.com/example/app/cmd/app": GoPackage(
+            import_path="github.com/example/app/cmd/app",
+            imports=("github.com/example/app/p2p", "github.com/example/app/p2p/simulations"),
+            module_path=None,
+            module_version=None,
+            is_main=True,
+        ),
+        "github.com/example/app/p2p": GoPackage(
+            import_path="github.com/example/app/p2p",
+            imports=("dep/x",),
+            module_path="github.com/example/app",
+            module_version="v0.0.0",
+            is_main=False,
+        ),
+        "github.com/example/app/p2p/simulations": GoPackage(
+            import_path="github.com/example/app/p2p/simulations",
+            imports=("dep/x",),
+            module_path="github.com/example/app",
+            module_version="v0.0.0",
+            is_main=False,
+        ),
+        "dep/x": GoPackage(
+            import_path="dep/x",
+            imports=(),
+            module_path="dep/x",
+            module_version="v1.0.0",
+            is_main=False,
+        ),
+    }
+    graph = GoGraph(
+        main_module="github.com/example/app",
+        packages=packages,
+        main_relative={
+            "github.com/example/app/p2p": "p2p",
+            "github.com/example/app/p2p/simulations": "p2p/simulations",
+        },
+        dependency_modules={"dep/x": "v1.0.0"},
+        load_errors=[],
+    )
+    zones = ZonesFile(
+        name="test",
+        path=Path("/tmp/test.json"),
+        sha256="x",
+        roles={"p2p_networking": "P2P"},
+        zones=(
+            ZoneSpec(
+                id="p2p",
+                role="p2p_networking",
+                rationale="",
+                patterns=("p2p", "p2p/*"),
+                exclude_patterns=("p2p/simulations", "p2p/simulations/*"),
+            ),
+        ),
+        hub_packages=(),
+    )
+    comp = structure.compute_structure(graph, zones)
+    assert comp.harness_excluded == 1
+
+
+def test_layout_guard_v110_offline():
+    import copy
+    import json
+    from pathlib import Path
+    from app.pipeline.structure import GoGraph, GoPackage, compute_structure, load_zones
+
+    data = json.load(open(Path(__file__).parent / "fixtures" / "scan7_first_party_packages.json"))
+    rels = data["packages"]
+    module = data["module"]
+    # build synthetic graph: main_relative = {import_path: rel}
+    main_relative = {f"{module}/{r}" if r else module: r for r in rels}
+    packages = {}
+    for ip, rel in main_relative.items():
+        packages[ip] = GoPackage(
+            import_path=ip,
+            imports=(),
+            module_path=module,
+            module_version="v0.0.0",
+            is_main=False,
+        )
+    graph = GoGraph(main_module=module, packages=packages, main_relative=main_relative, dependency_modules={}, load_errors=[])
+    zones = load_zones(version_tag="v1.10.26")
+    comp = compute_structure(graph, zones)
+    assert comp.dead_patterns == {}
+    assert comp.dead_excludes == {}
+    seeds = {z.id: z.seed_packages for z in comp.zones}
+    assert seeds == {
+        "consensus-engine": 23,
+        "storage": 7,
+        "p2p-network": 29,
+        "rpc-surface": 18,
+        "cryptography": 9,
+        "cli-tooling": 25,
+        "other": 41,
+    }
+    assert comp.harness_excluded == 26
+    effective = comp.first_party_packages - comp.harness_excluded
+    cov = 100.0 * comp.first_party_seeded / effective
+    assert cov >= 99.0
+
+
+def test_layout_guard_v117_offline():
+    import json
+    from pathlib import Path
+    from app.pipeline.structure import GoGraph, GoPackage, compute_structure, load_zones
+
+    data = json.load(open(Path(__file__).parent / "fixtures" / "scan5_first_party_packages.json"))
+    rels = data["packages"]
+    module = data["module"]
+    main_relative = {f"{module}/{r}" if r else module: r for r in rels}
+    packages = {}
+    for ip, rel in main_relative.items():
+        packages[ip] = GoPackage(
+            import_path=ip,
+            imports=(),
+            module_path=module,
+            module_version="v0.0.0",
+            is_main=False,
+        )
+    graph = GoGraph(main_module=module, packages=packages, main_relative=main_relative, dependency_modules={}, load_errors=[])
+    zones = load_zones(version_tag="v1.17.6")
+    comp = compute_structure(graph, zones)
+    assert comp.dead_patterns == {}
+    assert comp.dead_excludes == {}
+    seeds = {z.id: z.seed_packages for z in comp.zones}
+    assert seeds == {
+        "consensus-engine": 34,
+        "storage": 20,
+        "p2p-network": 25,
+        "rpc-surface": 24,
+        "cryptography": 12,
+        "cli-tooling": 25,
+        "other": 56,
+    }
+    assert comp.harness_excluded == 7
+    effective = comp.first_party_packages - comp.harness_excluded
+    cov = 100.0 * comp.first_party_seeded / effective
+    assert cov >= 99.0
