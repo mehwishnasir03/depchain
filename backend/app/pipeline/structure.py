@@ -520,6 +520,9 @@ class Computation:
     warnings: list[str] = field(default_factory=list)
     # (module_path, role) pairs reachable only through a layout's hub packages.
     hub_only: set[tuple[str, str]] = field(default_factory=set)
+    # Same as ``assignments`` but computed from the hub-free walk: roles that
+    # disappear without hub seeds are simply absent from this list.
+    hub_free_assignments: list[Assignment] = field(default_factory=list)
     # zone id -> patterns that matched no first-party package in this release.
     dead_patterns: dict[str, list[str]] = field(default_factory=dict)
     dead_excludes: dict[str, list[str]] = field(default_factory=dict)
@@ -663,6 +666,20 @@ def compute_structure(graph: GoGraph, zones_file: ZonesFile) -> Computation:
         for module_path in modules
         if module_path not in role_depths_hub_free.get(role, {})
     }
+    # Hub-free assignments: same exposure formula (1/distance) but using only
+    # the hub-free walk. Roles that disappear without hub seeds are absent.
+    for role in sorted(role_depths_hub_free):
+        for module_path, distance in sorted(role_depths_hub_free[role].items()):
+            if distance == 0:
+                continue
+            computation.hub_free_assignments.append(
+                Assignment(
+                    module_path=module_path,
+                    role=role,
+                    distance=distance,
+                    exposure=1.0 / distance,
+                )
+            )
 
     # Coverage of the package inventory, reported honestly including the
     # unmatched names (capped so a large release cannot bloat the state).
@@ -750,6 +767,9 @@ class StructureResult:
     # [dependency_version_id, role] pairs reachable only through a hub package.
     hub_only: list[list[Any]] = field(default_factory=list)
     hub_only_dependencies: int = 0
+    # [dependency_version_id, role, exposure] from the hub-free walk: roles
+    # that disappear without hub seeds are absent.
+    hub_free_exposure: list[list[Any]] = field(default_factory=list)
     dead_patterns: dict[str, list[str]] = field(default_factory=dict)
     dead_excludes: dict[str, list[str]] = field(default_factory=dict)
     excluded_counts: dict[str, int] = field(default_factory=dict)
@@ -774,6 +794,7 @@ class StructureResult:
             "unreached_reason": NOT_REACHED_REASON,
             "hub_only": list(self.hub_only),
             "hub_only_dependencies": self.hub_only_dependencies,
+            "hub_free_exposure": [list(x) for x in self.hub_free_exposure],
             "dead_patterns": {k: list(v) for k, v in self.dead_patterns.items()},
             "dead_excludes": {k: list(v) for k, v in self.dead_excludes.items()},
             "excluded_counts": {k: int(v) for k, v in self.excluded_counts.items()},
@@ -805,6 +826,9 @@ def _record_state(
     structure_state = dict(config.get("structure") or {})
     structure_state["status"] = status
     structure_state["updated_at"] = _now().isoformat()
+    if status == "succeeded":
+        # A succeeded step must not leave a stale failure_reason.
+        structure_state.pop("failure_reason", None)
     if failure_reason is not None:
         structure_state["failure_reason"] = failure_reason[:8000]
     structure_state.update(details)
@@ -1061,6 +1085,25 @@ def _persist(
         hub_only_deps.add(dependency_version_id)
     result.hub_only = hub_only_rows
     result.hub_only_dependencies = len(hub_only_deps)
+
+    # hub_free_exposure: same mapping as assignments but from the hub-free walk.
+    hub_free_rows: list[list[Any]] = []
+    for module_path, role in {
+        (a.module_path, a.role) for a in computation.hub_free_assignments
+    }:
+        dependency_version_id = golang_id_by_name.get(module_path)
+        if dependency_version_id is None:
+            continue
+        exposure = next(
+            (
+                a.exposure
+                for a in computation.hub_free_assignments
+                if a.module_path == module_path and a.role == role
+            ),
+            0.0,
+        )
+        hub_free_rows.append([dependency_version_id, role, exposure])
+    result.hub_free_exposure = hub_free_rows
 
     result.dead_patterns = computation.dead_patterns
     result.dead_excludes = computation.dead_excludes

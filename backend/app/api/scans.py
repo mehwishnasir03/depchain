@@ -1,4 +1,5 @@
 import logging
+from typing import Any
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query
 from sqlalchemy.orm import Session
@@ -7,16 +8,18 @@ from app.db.models import (
     Dependency,
     DependencyRoleAssignment,
     DependencyVersion,
+    Evidence,
     Finding,
     FunctionalRole,
     Release,
     ReleaseDependency,
+    RiskScore,
     Scan,
     Vulnerability,
 )
 from app.db.session import SessionLocal, get_db
 from app.pipeline import fetch, sbom as sbom_pipeline, structure
-from app.pipeline import vuln_match
+from app.pipeline import risk_engine, vuln_match
 from app.pipeline.osv_client import OSV_API_BASE
 from app.schemas.sbom import (
     DependencyEntry,
@@ -35,6 +38,10 @@ from app.schemas.vuln import (
     FindingEntry,
     FindingList,
     VulnScanAccepted,
+)
+from app.schemas.risk import (
+    RiskList,
+    RiskScanAccepted,
 )
 
 logger = logging.getLogger(__name__)
@@ -577,6 +584,223 @@ def list_exposure(
         unreached_count=len(unreached),
         unreached=unreached,
         warnings=list(state.get("warnings") or []),
+        state=state or None,
+    )
+
+
+def _run_risk_in_background(scan_id: int) -> None:
+    """Score risks on a fresh session, outside the request's session."""
+    db = SessionLocal()
+    try:
+        scan = db.get(Scan, scan_id)
+        if scan is None:
+            logger.error("Scan %s vanished before risk scoring", scan_id)
+            return
+        risk_engine.assign_risk(db, scan)
+    except Exception:  # noqa: BLE001 - never let a background task escape
+        logger.exception("Unhandled error running risk scoring for scan %s", scan_id)
+    finally:
+        db.close()
+
+
+@router.post("/scans/{scan_id}/risk", response_model=RiskScanAccepted)
+def start_risk(
+    scan_id: int,
+    background: BackgroundTasks,
+    db: Session = Depends(get_db),
+) -> RiskScanAccepted:
+    scan = db.get(Scan, scan_id)
+    if scan is None:
+        raise HTTPException(
+            status_code=404, detail=f"Scan with id {scan_id} not found"
+        )
+    if scan.status != fetch.STATUS_SUCCEEDED:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                f"scan {scan_id} is '{scan.status}'; risk scoring requires a "
+                f"successful fetch ('{fetch.STATUS_SUCCEEDED}')"
+            ),
+        )
+    vuln_state = (scan.config_json or {}).get("vuln") or {}
+    if vuln_state.get("status") != "succeeded":
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                f"scan {scan_id} has no successful vulnerability matching; "
+                f"run the vulnerability step first"
+            ),
+        )
+
+    background.add_task(_run_risk_in_background, scan_id)
+    logger.info("Queued risk scoring for scan %s", scan_id)
+    return RiskScanAccepted(
+        scan_id=scan_id,
+        status=risk_engine.RISK_STATUS_PENDING,
+    )
+
+
+@router.get("/scans/{scan_id}/risk", response_model=RiskList)
+def list_risk(
+    scan_id: int,
+    db: Session = Depends(get_db),
+    min_score: float | None = Query(
+        default=None, ge=0.0, le=10.0,
+        description="Only findings whose final risk score is at least this value",
+    ),
+    kev_only: bool = Query(
+        default=False, description="Only findings on the CISA KEV catalog"
+    ),
+    dedupe: bool = Query(
+        default=True,
+        description=(
+            "Return one entry per (dependency version, advisory_key). "
+            "Default true: a CVE reported as both GHSA- and GO- appears once."
+        ),
+    ),
+    limit: int = Query(default=200, ge=1, le=5000),
+    offset: int = Query(default=0, ge=0),
+) -> RiskList:
+    scan = db.get(Scan, scan_id)
+    if scan is None:
+        raise HTTPException(
+            status_code=404, detail=f"Scan with id {scan_id} not found"
+        )
+
+    state = risk_engine.risk_state(scan)
+
+    # Load scored findings with risk scores.
+    from app.db.models import DependencyVersion, RiskScore
+
+    rows = (
+        db.query(
+            Finding.id,
+            DependencyVersion.id,
+            Dependency.package_name,
+            DependencyVersion.version,
+            Dependency.ecosystem,
+            Vulnerability.osv_id,
+            Vulnerability.cve_id,
+            Vulnerability.summary,
+            Vulnerability.cvss_score,
+            Vulnerability.epss_score,
+            Vulnerability.is_kev,
+            Vulnerability.source_json,
+            RiskScore.base_severity_component,
+            RiskScore.exploitability_component,
+            RiskScore.role_multiplier,
+            RiskScore.exposure_multiplier,
+            RiskScore.final_score,
+            Evidence.content,
+        )
+        .join(Vulnerability, Vulnerability.id == Finding.vulnerability_id)
+        .join(DependencyVersion, DependencyVersion.id == Finding.dependency_version_id)
+        .join(Dependency, Dependency.id == DependencyVersion.dependency_id)
+        .join(RiskScore, RiskScore.finding_id == Finding.id)
+        .outerjoin(Evidence, Evidence.risk_score_id == RiskScore.id)
+        .filter(Finding.scan_id == scan_id)
+    )
+
+    all_rows = rows.all()
+    entries: list[dict[str, Any]] = []
+    for (
+        finding_id,
+        dv_id,
+        package_name,
+        version,
+        ecosystem,
+        osv_id,
+        cve_id,
+        summary,
+        cvss_score,
+        epss_score,
+        is_kev,
+        source_json,
+        base_severity_component,
+        exploitability_component,
+        role_multiplier,
+        exposure_multiplier,
+        final_score,
+        evidence_content,
+    ) in all_rows:
+        if min_score is not None and (final_score or 0.0) < min_score:
+            continue
+        if kev_only and not is_kev:
+            continue
+
+        # Extract severity_label from _depchain metadata in source_json.
+        severity_label = None
+        if isinstance(source_json, dict):
+            depchain = source_json.get("_depchain")
+            if isinstance(depchain, dict):
+                severity_label = depchain.get("severity_label")
+
+        content = evidence_content or {}
+        roles = content.get("role_contributions", [])
+        entries.append(
+            {
+                "finding_id": finding_id,
+                "dependency_version_id": dv_id,
+                "package_name": package_name,
+                "version": version,
+                "ecosystem": ecosystem,
+                "osv_id": osv_id,
+                "cve_id": cve_id,
+                "advisory_key": cve_id or osv_id,
+                "summary": summary,
+                "cvss_score": cvss_score,
+                "severity_label": severity_label,
+                "severity_basis": content.get("severity_basis", "cvss"),
+                "s_component": content.get("s_component", 0.0),
+                "c_component": content.get("c_component", 0.0),
+                "context_known": content.get("context_known", False),
+                "roles": roles,
+                "role_multiplier": role_multiplier or 0.0,
+                "exposure_multiplier": exposure_multiplier or 0.0,
+                "base_severity_component": base_severity_component or 0.0,
+                "exploitability_component": exploitability_component or 0.0,
+                "epss_score": epss_score,
+                "epss_known": content.get("epss_known", False),
+                "is_kev": bool(is_kev),
+                "final_score": final_score or 0.0,
+                "kev_floor_applied": content.get("kev_floor_applied", False),
+                "hub_free_score": content.get("hub_free_score"),
+                "cvss_only_score": content.get("cvss_only_score"),
+                "explanation": content.get("explanation", ""),
+            }
+        )
+
+    # Dedupe: one entry per (dependency_version_id, advisory_key), preferring
+    # scored entries and higher final scores.
+    if dedupe:
+        best: dict[tuple[int, str], dict[str, Any]] = {}
+        for entry in entries:
+            key = (entry["dependency_version_id"], entry["advisory_key"])
+            existing = best.get(key)
+            if existing is None or entry["final_score"] > existing["final_score"]:
+                best[key] = entry
+        entries = list(best.values())
+
+    entries.sort(key=lambda e: (-e["final_score"], e["package_name"], e["version"]))
+    total = len(entries)
+    scored_count = sum(1 for e in entries if e["severity_basis"] != "unscored")
+    unscored_count = total - scored_count
+
+    return RiskList(
+        scan_id=scan_id,
+        total=total,
+        scored_count=scored_count,
+        unscored_count=unscored_count,
+        counts_by_severity_basis=(state.get("counts_by_severity_basis") or {}),
+        context_unknown_count=state.get("context_unknown_count") or 0,
+        kev_floor_count=state.get("kev_floor_count") or 0,
+        entries=entries[offset : offset + limit],
+        unscored=state.get("unscored") or [],
+        filters_applied={
+            "min_score": min_score,
+            "kev_only": kev_only,
+            "dedupe": dedupe,
+        },
         state=state or None,
     )
 

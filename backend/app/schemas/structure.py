@@ -89,6 +89,7 @@ class StructureState(BaseModel):
     layout: str | None = None
     hub_only: list[list[Any]] = []
     hub_only_dependencies: int | None = None
+    hub_free_exposure: list[list[Any]] = []
     dead_patterns: dict[str, list[str]] = {}
     dead_excludes: dict[str, list[str]] = {}
     excluded_counts: dict[str, int] = {}

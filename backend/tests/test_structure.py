@@ -318,6 +318,27 @@ def test_hub_only_flags_dependencies_reached_only_through_a_hub():
     assert ("dep/shared", "storage") not in computation.hub_only
 
 
+def test_hub_free_assignments_drop_hub_only_roles():
+    """Roles that only reach a dependency through a hub seed are absent from
+    the hub-free walk; roles with their own seeds keep the same exposure."""
+    computation = structure.compute_structure(
+        structure.parse_go_packages(HUB_LISTING), HUB_ZONES
+    )
+
+    hub_free = {
+        (a.module_path, a.role): a.exposure
+        for a in computation.hub_free_assignments
+    }
+    # consensus's dep/hubdep was only reachable via the `core` hub: absent.
+    assert ("dep/hubdep", "consensus") not in hub_free
+    # rpc_surface reaches dep/rpcdep directly (no hub): exposure 1.0.
+    assert hub_free[("dep/rpcdep", "rpc_surface")] == 1.0
+    # storage reaches dep/shared directly (no hub): exposure 1.0.
+    assert hub_free[("dep/shared", "storage")] == 1.0
+    # rpc_surface also reaches dep/shared directly: exposure 1.0.
+    assert hub_free[("dep/shared", "rpc_surface")] == 1.0
+
+
 def test_removing_hubs_does_not_change_exposures_only_membership():
     """Hub-only is computed from a second walk; the real assignment distances
     (and thus exposures) must be untouched by it."""
@@ -1307,3 +1328,43 @@ def test_layout_guard_v117_offline():
     effective = comp.first_party_packages - comp.harness_excluded
     cov = 100.0 * comp.first_party_seeded / effective
     assert cov >= 99.0
+
+
+# --- failure_reason clearing -------------------------------------------------
+
+
+def test_structure_record_state_clears_failure_reason_on_success(scan_with_deps):
+    db = SessionLocal()
+    try:
+        scan = db.get(Scan, scan_with_deps)
+        from app.pipeline.structure import _record_state
+
+        # Record a failure first
+        _record_state(db, scan, "failed", failure_reason="something broke")
+        db.refresh(scan)
+        state = (scan.config_json or {}).get("structure") or {}
+        assert state.get("failure_reason") == "something broke"
+
+        # Record success: failure_reason must be cleared
+        _record_state(db, scan, "succeeded", assignments=5)
+        db.refresh(scan)
+        state = (scan.config_json or {}).get("structure") or {}
+        assert state.get("status") == "succeeded"
+        assert state.get("failure_reason") is None
+    finally:
+        db.close()
+
+
+def test_structure_record_state_keeps_failure_reason_on_failure(scan_with_deps):
+    db = SessionLocal()
+    try:
+        scan = db.get(Scan, scan_with_deps)
+        from app.pipeline.structure import _record_state
+
+        _record_state(db, scan, "failed", failure_reason="persistent error")
+        db.refresh(scan)
+        state = (scan.config_json or {}).get("structure") or {}
+        assert state.get("status") == "failed"
+        assert state.get("failure_reason") == "persistent error"
+    finally:
+        db.close()
