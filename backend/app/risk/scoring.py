@@ -50,6 +50,11 @@ class ScoredFinding:
     cvss_only_score: float | None = None
     epss_known: bool = False
     explanation: str = ""
+    # Package-level variant fields (additive, v1 final_score unchanged).
+    pkg_level_score: float | None = None
+    pkg_applicability: str | None = None  # 'unavailable' | 'none_compiled' | 'some_compiled'
+    pkg_kev_not_compiled: bool = False
+    pkg_role_contributions: list[RoleContribution] = field(default_factory=list)
 
 
 def _clip(value: float, lo: float, hi: float) -> float:
@@ -215,6 +220,136 @@ def score(
     )
 
 
+def pkg_level_score(
+    *,
+    finding_id: int,
+    cvss_score: float | None,
+    severity_label: str | None,
+    epss_score: float | None,
+    is_kev: bool,
+    applicability: str,
+    package_role_exposures: list[tuple[str, float]] | None = None,
+    role_exposures: list[tuple[str, float]] | None = None,
+    role_weights: dict[str, float] | None = None,
+) -> ScoredFinding:
+    """Package-level risk score (additive variant; v1 final_score unchanged).
+
+    ``applicability`` selects how the context component C is derived:
+
+    * ``unavailable`` -- no affected import paths at all; C comes from the
+      module-level ``role_exposures`` so the result equals the v1 final score.
+    * ``none_compiled`` -- affected paths exist but none is compiled in this
+      release; C = ``config.NOT_COMPILED_CONTEXT`` (0.0).
+    * ``some_compiled`` -- at least one affected path is compiled; C comes from
+      ``package_role_exposures`` (min distance per role, exposure = 1/distance).
+
+    The KEV floor applies the same way as v1, plus ``kev_not_compiled`` is set
+    when ``is_kev`` and applicability is ``none_compiled``.
+
+    Pure function: no DB, no network, no side effects.
+    """
+    weights = role_weights if role_weights is not None else config.ROLE_WEIGHTS
+    other_weight = weights.get("other", config.ROLE_OTHER)
+
+    # --- S component (identical to v1) ---
+    s_cvss = _cvss_to_s(cvss_score)
+    if s_cvss is not None:
+        severity_basis = "cvss"
+        s_component = s_cvss
+    else:
+        s_label = _label_to_s(severity_label)
+        if s_label is not None:
+            severity_basis = "label_estimate"
+            s_component = s_label
+        else:
+            severity_basis = "unscored"
+            s_component = 0.0
+
+    # --- C component (depends on applicability) ---
+    kev_not_compiled = False
+    if applicability == "unavailable":
+        # Same as module-level: use module-level role exposures.
+        c_component, context_known, role_weight, role_exposure, contributions = (
+            _compute_context(role_exposures or [], weights, other_weight)
+        )
+    elif applicability == "none_compiled":
+        c_component = config.NOT_COMPILED_CONTEXT
+        context_known = True
+        role_weight = 0.0
+        role_exposure = 0.0
+        contributions = []
+        if is_kev:
+            kev_not_compiled = True
+    else:  # "some_compiled"
+        c_component, context_known, role_weight, role_exposure, contributions = (
+            _compute_context(package_role_exposures or [], weights, other_weight)
+        )
+
+    pkg_role_contributions = list(contributions)
+
+    # --- Final score ---
+    # v1 final_score is computed from module-level exposures (unchanged by the
+    # package-level variant). pkg_level_score is the additive variant.
+    module_c, module_ctx, _, _, _ = _compute_context(
+        role_exposures or [], weights, other_weight
+    )
+    v1_final = _final_score(s_component, module_c)
+    v1_kev_floor = False
+    if is_kev and v1_final < config.KEV_FLOOR:
+        v1_final = config.KEV_FLOOR
+        v1_kev_floor = True
+
+    final = _final_score(s_component, c_component)
+    kev_floor_applied = False
+    if is_kev and final < config.KEV_FLOOR:
+        final = config.KEV_FLOOR
+        kev_floor_applied = True
+
+    # --- cvss_only_score ---
+    cvss_only_score = _final_score(s_component, config.CONTEXT_UNKNOWN)
+
+    # --- Exploitability ---
+    epss_known = epss_score is not None
+    exploitability_component = epss_score if epss_known else 0.0
+
+    # --- Explanation ---
+    if applicability == "none_compiled":
+        explanation = "No affected package compiled in this release; scored with no structural context."
+    elif applicability == "unavailable":
+        explanation = "No affected import paths available; scored at module level."
+    elif contributions:
+        top = max(contributions, key=lambda c: c.product)
+        explanation = (
+            f"Highest package role contribution: {top.role} "
+            f"(weight={top.weight}, exposure={top.exposure}, product={top.product:.3f})."
+        )
+    else:
+        explanation = "No package structural context roles."
+
+    return ScoredFinding(
+        finding_id=finding_id,
+        severity_basis=severity_basis,
+        s_component=s_component,
+        c_component=c_component,
+        context_known=context_known,
+        role_multiplier=role_weight,
+        exposure_multiplier=role_exposure,
+        role_contributions=contributions,
+        base_severity_component=s_component,
+        exploitability_component=exploitability_component,
+        final_score=v1_final,
+        kev_floor_applied=v1_kev_floor,
+        hub_free_score=None,
+        cvss_only_score=cvss_only_score,
+        epss_known=epss_known,
+        explanation=explanation,
+        pkg_level_score=final,
+        pkg_applicability=applicability,
+        pkg_kev_not_compiled=kev_not_compiled,
+        pkg_role_contributions=pkg_role_contributions,
+    )
+
+
 def evidence_breakdown(scored: ScoredFinding) -> dict:
     """Build the evidence JSONB content for a scored finding."""
     return {
@@ -236,4 +371,17 @@ def evidence_breakdown(scored: ScoredFinding) -> dict:
         "hub_free_score": scored.hub_free_score,
         "cvss_only_score": scored.cvss_only_score,
         "explanation": scored.explanation,
+        # Package-level variant (additive; absent/None when not computed).
+        "pkg_level_score": scored.pkg_level_score,
+        "pkg_applicability": scored.pkg_applicability,
+        "pkg_kev_not_compiled": scored.pkg_kev_not_compiled,
+        "pkg_role_contributions": [
+            {
+                "role": c.role,
+                "weight": c.weight,
+                "exposure": c.exposure,
+                "product": c.product,
+            }
+            for c in scored.pkg_role_contributions
+        ],
     }

@@ -1,9 +1,13 @@
 """Read-only risk evaluation: compare DepChain risk scores vs plain CVSS.
 
-Queries the database for scored findings, recomputes scores with alternative
-parameters, and reports Spearman rank correlations, top-10 overlap, hub-free
-and sensitivity results, and named dependency rows. No network, no writes,
-no schema changes.
+Adds the package-level variant (pkg_level_score) alongside v1:
+- counts per applicability class (unavailable / none_compiled / some_compiled)
+- Spearman (with n) and tie-aware top 10 for v1 vs CVSS-only and
+  pkg_level vs CVSS-only, at advisory and dependency-version level
+- x/crypto ssh rows and docker/docker rows under v1 and pkg_level
+- rank of the first KEV finding under each
+
+No network, no writes, no schema changes.
 """
 
 from __future__ import annotations
@@ -22,7 +26,6 @@ from app.db.models import (  # noqa: E402
 )
 from app.db.session import SessionLocal  # noqa: E402
 from app.risk import config  # noqa: E402
-from app.risk.scoring import score  # noqa: E402
 
 NAMED_DEPS = [
     "docker/docker",
@@ -36,6 +39,14 @@ NAMED_DEPS = [
     "blst",
 ]
 
+DOCKER_PREFIX = "github.com/docker/docker"
+XCRYPTO_PREFIX = "golang.org/x/crypto"
+XCRYPTO_SSH_PREFIX = "golang.org/x/crypto/ssh"
+
+
+# ---------------------------------------------------------------------------
+# Pure helpers
+# ---------------------------------------------------------------------------
 
 def _spearman(xs: list[float], ys: list[float]) -> tuple[float | None, int]:
     """Pure-Python Spearman rank correlation with average ranks for ties.
@@ -84,17 +95,20 @@ def _corr_line(label: str, result: tuple[float | None, int]) -> str:
 def _overlap_line(label: str, overlap: int, total: int, n: int) -> str:
     if n < 10:
         return f"  {label}: {overlap}/{total} (n={n}) -> n < 10: not meaningful"
-    return f"  {label}: {overlap}/{total} ({overlap/total:.2f}) (n={n})"
+    return f"  {label}: {overlap}/{total} ({overlap / total:.2f}) (n={n})"
 
 
-def _top10_overlap(
-    rows_a: list[dict[str, Any]], rows_b: list[dict[str, Any]]
-) -> tuple[int, int]:
-    keys_a = {(r["dependency_version_id"], r["advisory_key"]) for r in rows_a[:10]}
-    keys_b = {(r["dependency_version_id"], r["advisory_key"]) for r in rows_b[:10]}
-    overlap = len(keys_a & keys_b)
-    return overlap, len(keys_a)
+def _top10_keys(rows: list[dict[str, Any]]) -> set[tuple]:
+    return {(r["dependency_version_id"], r["advisory_key"]) for r in rows[:10]}
 
+
+def _top10_keys_dep(rows: list[dict[str, Any]]) -> set[tuple]:
+    return {(r["package_name"], r["version"]) for r in rows[:10]}
+
+
+# ---------------------------------------------------------------------------
+# Data loading
+# ---------------------------------------------------------------------------
 
 def _load_scan_rows(db, scan_id: int) -> list[dict[str, Any]]:
     """Load all scored findings for a scan with evidence content and source_json."""
@@ -141,7 +155,6 @@ def _load_scan_rows(db, scan_id: int) -> list[dict[str, Any]]:
     ) in rows:
         content = content or {}
         advisory_key = cve_id or osv_id
-        # severity_label from _depchain metadata in source_json
         severity_label = None
         if isinstance(source_json, dict):
             depchain = source_json.get("_depchain")
@@ -170,6 +183,14 @@ def _load_scan_rows(db, scan_id: int) -> list[dict[str, Any]]:
                 "cvss_only_score": content.get("cvss_only_score"),
                 "role_contributions": content.get("role_contributions", []),
                 "explanation": content.get("explanation", ""),
+                # Package-level variant
+                "pkg_level_score": content.get("pkg_level_score"),
+                "pkg_applicability": content.get("pkg_applicability"),
+                "pkg_kev_not_compiled": content.get("pkg_kev_not_compiled", False),
+                "pkg_role_contributions": content.get("pkg_role_contributions", []),
+                "affected_paths_compiled": content.get("affected_paths_compiled", []),
+                "package_role_exposures": content.get("package_role_exposures", []),
+                "source_json": source_json,
             }
         )
     return results
@@ -188,6 +209,32 @@ def _distinct_advisories(
     return list(best.values())
 
 
+def _distinct_deps(
+    distinct: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """One row per (package_name, version), max pkg_level_score and max final_score."""
+    by_dep: dict[tuple[str, str], dict[str, Any]] = {}
+    for r in distinct:
+        key = (r["package_name"], r["version"])
+        existing = by_dep.get(key)
+        if existing is None:
+            by_dep[key] = dict(r)
+        else:
+            if r["final_score"] > existing["final_score"]:
+                existing["final_score"] = r["final_score"]
+            if r["pkg_level_score"] is not None and (
+                existing["pkg_level_score"] is None
+                or r["pkg_level_score"] > existing["pkg_level_score"]
+            ):
+                existing["pkg_level_score"] = r["pkg_level_score"]
+            if r["cvss_score"] is not None and (
+                existing["cvss_score"] is None
+                or r["cvss_score"] > existing["cvss_score"]
+            ):
+                existing["cvss_score"] = r["cvss_score"]
+    return list(by_dep.values())
+
+
 def _named_dep_match(package_name: str) -> str | None:
     """Return the NAMED_DEPS entry that is a substring of package_name, or None."""
     lower = package_name.lower()
@@ -197,182 +244,265 @@ def _named_dep_match(package_name: str) -> str | None:
     return None
 
 
+def _tie_aware_top10(
+    distinct: list[dict[str, Any]], score_key: str = "final_score"
+) -> tuple[float, list[dict[str, Any]], int | None]:
+    """Return (cutoff_score, all rows >= cutoff, rank of first KEV)."""
+    by_final = sorted(distinct, key=lambda r: -(r[score_key] or 0.0))
+    if not by_final:
+        return 0.0, [], None
+    cutoff = by_final[min(9, len(by_final) - 1)][score_key] or 0.0
+    tied = [r for r in by_final if (r[score_key] or 0.0) >= cutoff - 1e-9]
+    first_kev_rank = None
+    for i, r in enumerate(by_final, 1):
+        if r["is_kev"]:
+            first_kev_rank = i
+            break
+    return cutoff, tied, first_kev_rank
+
+
+# ---------------------------------------------------------------------------
+# Per-scan evaluation
+# ---------------------------------------------------------------------------
+
 def _evaluate_scan(db, scan_id: int) -> dict[str, Any]:
     rows = _load_scan_rows(db, scan_id)
     distinct = _distinct_advisories(rows)
+    dep_rows = _distinct_deps(distinct)
 
     severity_counts: dict[str, int] = defaultdict(int)
-    for row in distinct:
-        severity_counts[row["severity_basis"]] += 1
+    applic_counts: dict[str, int] = defaultdict(int)
+    for r in distinct:
+        severity_counts[r["severity_basis"]] += 1
+        applic_counts[r["pkg_applicability"] or "unknown"] += 1
 
-    # --- Spearman: final vs cvss_only (real CVSS only) ---
-    cvss_rows = [
+    # --- Advisory-level: v1 vs CVSS-only ---
+    cvss_rows_adv = [
         r for r in distinct if r["cvss_score"] is not None and r["cvss_only_score"] is not None
     ]
-    spearman_cvss_only = _spearman(
-        [r["final_score"] for r in cvss_rows],
-        [r["cvss_only_score"] for r in cvss_rows],
+    spearman_v1_cvss_adv = _spearman(
+        [r["final_score"] for r in cvss_rows_adv],
+        [r["cvss_only_score"] for r in cvss_rows_adv],
     )
-
-    # --- Spearman: final vs cvss_only (including label estimates) ---
-    all_cvss_rows = [r for r in distinct if r["cvss_only_score"] is not None]
-    spearman_all = _spearman(
-        [r["final_score"] for r in all_cvss_rows],
-        [r["cvss_only_score"] for r in all_cvss_rows],
-    )
-
-    # --- Top-10 overlap: final vs cvss_only ---
-    by_final = sorted(distinct, key=lambda r: -r["final_score"])
-    by_cvss = sorted(
+    by_final_adv = sorted(distinct, key=lambda r: -r["final_score"])
+    by_cvss_adv = sorted(
         [r for r in distinct if r["cvss_score"] is not None],
         key=lambda r: -(r["cvss_score"] or 0.0),
     )
-    overlap_cvss = _top10_overlap(by_final, by_cvss)
+    overlap_v1_cvss_adv = len(_top10_keys(by_final_adv) & _top10_keys(by_cvss_adv))
 
-    # --- Hub-free analysis ---
-    # "vanished without hubs" = context_known is True and hub_free_score is None
-    vanished_rows = [
+    # --- Advisory-level: pkg_level vs CVSS-only ---
+    pkg_cvss_rows_adv = [
         r for r in distinct
-        if r["context_known"] is True and r["hub_free_score"] is None
+        if r["pkg_level_score"] is not None and r["cvss_only_score"] is not None
     ]
-    # Unknown-context findings (not reached / not Go): context_known is False
-    unknown_context_rows = [
-        r for r in distinct if r["context_known"] is False
+    spearman_pkg_cvss_adv = _spearman(
+        [r["pkg_level_score"] for r in pkg_cvss_rows_adv],
+        [r["cvss_only_score"] for r in pkg_cvss_rows_adv],
+    )
+    by_pkg_adv = sorted(
+        distinct, key=lambda r: -(r["pkg_level_score"] or 0.0)
+    )
+    overlap_pkg_cvss_adv = len(_top10_keys(by_pkg_adv) & _top10_keys(by_cvss_adv))
+
+    # --- Dependency-version level: v1 vs CVSS-only ---
+    cvss_dep = [r for r in dep_rows if r["cvss_score"] is not None]
+    spearman_v1_cvss_dep = _spearman(
+        [r["final_score"] for r in cvss_dep],
+        [r["cvss_score"] for r in cvss_dep],
+    )
+    by_final_dep = sorted(dep_rows, key=lambda r: -r["final_score"])
+    by_cvss_dep = sorted(
+        cvss_dep, key=lambda r: -(r["cvss_score"] or 0.0)
+    )
+    overlap_v1_cvss_dep = len(_top10_keys_dep(by_final_dep) & _top10_keys_dep(by_cvss_dep))
+
+    # --- Dependency-version level: pkg_level vs CVSS-only ---
+    pkg_cvss_dep = [
+        r for r in dep_rows
+        if r["pkg_level_score"] is not None and r["cvss_score"] is not None
     ]
-    # Hub-free rows that have a score
-    hub_free_rows = [r for r in distinct if r["hub_free_score"] is not None]
+    spearman_pkg_cvss_dep = _spearman(
+        [r["pkg_level_score"] for r in pkg_cvss_dep],
+        [r["cvss_score"] for r in pkg_cvss_dep],
+    )
+    by_pkg_dep = sorted(
+        dep_rows, key=lambda r: -(r["pkg_level_score"] or 0.0)
+    )
+    overlap_pkg_cvss_dep = len(_top10_keys_dep(by_pkg_dep) & _top10_keys_dep(by_cvss_dep))
 
-    # Convention 1: exclude vanished findings
-    hf_excl = hub_free_rows
-    spearman_hf_excl = _spearman(
-        [r["final_score"] for r in hf_excl],
-        [r["hub_free_score"] for r in hf_excl],
-    ) if len(hf_excl) >= 2 else (None, len(hf_excl))
-    by_hf_excl = sorted(hf_excl, key=lambda r: -(r["hub_free_score"] or 0.0))
-    overlap_hf_excl = _top10_overlap(by_final[:10], by_hf_excl[:10])
+    # --- Tie-aware top 10: v1 ---
+    cutoff_v1, tied_v1, kev_rank_v1 = _tie_aware_top10(distinct, "final_score")
 
-    # Convention 2: vanished findings given C=0.5
-    hf_incl_rows = []
-    for r in distinct:
-        if r["hub_free_score"] is None:
-            # Recompute with C=0.5 (no roles)
-            recomputed = score(
-                finding_id=0,
-                cvss_score=r["cvss_score"],
-                severity_label=r["severity_label"],
-                epss_score=r["epss_score"],
-                is_kev=r["is_kev"],
-                role_exposures=[],
-                hub_free_exposures=None,
-            )
-            hf_incl_rows.append({**r, "hub_free_score_c05": recomputed.final_score})
-        else:
-            hf_incl_rows.append({**r, "hub_free_score_c05": r["hub_free_score"]})
-    spearman_hf_incl = _spearman(
-        [r["final_score"] for r in hf_incl_rows],
-        [r["hub_free_score_c05"] for r in hf_incl_rows],
-    ) if len(hf_incl_rows) >= 2 else (None, len(hf_incl_rows))
-    by_hf_incl = sorted(hf_incl_rows, key=lambda r: -(r["hub_free_score_c05"] or 0.0))
-    overlap_hf_incl = _top10_overlap(by_final[:10], by_hf_incl[:10])
+    # --- Tie-aware top 10: pkg_level ---
+    cutoff_pkg, tied_pkg, kev_rank_pkg = _tie_aware_top10(distinct, "pkg_level_score")
 
-    # --- Sensitivity: (i) all weights 1.0, (ii) default with cli_tooling=1.0 ---
-    sens_all_ones = []
-    sens_cli_tooling_1 = []
-    for row in distinct:
-        role_exposures = [
-            (c["role"], c["exposure"]) for c in row["role_contributions"]
-        ]
-        all_ones_weights = {role: 1.0 for role in config.ROLE_WEIGHTS}
-        cli_weights = dict(config.ROLE_WEIGHTS)
-        cli_weights["cli_tooling"] = 1.0
+    # --- x/crypto ssh and docker/docker rows ---
+    xcrypto_ssh_rows = [
+        r for r in distinct if r["package_name"].startswith(XCRYPTO_SSH_PREFIX)
+    ]
+    docker_rows = [
+        r for r in distinct if r["package_name"].startswith(DOCKER_PREFIX)
+    ]
 
-        r1 = score(
-            finding_id=0,
-            cvss_score=row["cvss_score"],
-            severity_label=row["severity_label"],
-            epss_score=row["epss_score"],
-            is_kev=row["is_kev"],
-            role_exposures=role_exposures,
-            hub_free_exposures=None,
-            role_weights=all_ones_weights,
-        )
-        r2 = score(
-            finding_id=0,
-            cvss_score=row["cvss_score"],
-            severity_label=row["severity_label"],
-            epss_score=row["epss_score"],
-            is_kev=row["is_kev"],
-            role_exposures=role_exposures,
-            hub_free_exposures=None,
-            role_weights=cli_weights,
-        )
-        sens_all_ones.append({**row, "sens_final": r1.final_score})
-        sens_cli_tooling_1.append({**row, "sens_final": r2.final_score})
-
-    spearman_sens_all = _spearman(
-        [r["final_score"] for r in sens_all_ones],
-        [r["sens_final"] for r in sens_all_ones],
-    ) if len(sens_all_ones) >= 2 else (None, len(sens_all_ones))
-    spearman_sens_cli = _spearman(
-        [r["final_score"] for r in sens_cli_tooling_1],
-        [r["sens_final"] for r in sens_cli_tooling_1],
-    ) if len(sens_cli_tooling_1) >= 2 else (None, len(sens_cli_tooling_1))
-
-    # --- Top 10 by final ---
-    top10 = sorted(distinct, key=lambda r: -r["final_score"])[:10]
-
-    # --- Named deps (substring match) ---
-    named_rows = []
-    found_names: set[str] = set()
-    for row in distinct:
-        matched = _named_dep_match(row["package_name"])
-        if matched and matched not in found_names:
-            found_names.add(matched)
-            named_rows.append(row)
-    for row in distinct:
-        matched = _named_dep_match(row["package_name"])
-        if matched and matched in found_names:
-            if not any(
-                r["dependency_version_id"] == row["dependency_version_id"]
-                and r["advisory_key"] == row["advisory_key"]
-                for r in named_rows
-            ):
-                named_rows.append(row)
-
-    named_present = {_named_dep_match(r["package_name"]) for r in distinct if _named_dep_match(r["package_name"])}
-
-    # --- Distribution of final scores over ALL distinct advisories ---
+    # --- Distribution of final scores ---
     buckets = [(0.0, 2.0), (2.0, 4.0), (4.0, 6.0), (6.0, 8.0), (8.0, 10.0)]
     bucket_counts = []
     for lo, hi in buckets:
         count = sum(1 for r in distinct if lo <= r["final_score"] < hi)
         bucket_counts.append((lo, hi, count))
-    # Include exact 10.0 in the last bucket
-    bucket_counts[-1] = (8.0, 10.0, sum(1 for r in distinct if 8.0 <= r["final_score"] <= 10.0))
+    bucket_counts[-1] = (
+        8.0,
+        10.0,
+        sum(1 for r in distinct if 8.0 <= r["final_score"] <= 10.0),
+    )
 
     return {
         "scan_id": scan_id,
         "distinct_count": len(distinct),
+        "dep_count": len(dep_rows),
         "severity_basis_counts": dict(severity_counts),
-        "spearman_cvss_only": spearman_cvss_only,
-        "spearman_all": spearman_all,
-        "overlap_cvss": overlap_cvss,
-        "n_cvss_overlap": len(by_cvss),
-        "spearman_hf_excl": spearman_hf_excl,
-        "overlap_hf_excl": overlap_hf_excl,
-        "spearman_hf_incl": spearman_hf_incl,
-        "overlap_hf_incl": overlap_hf_incl,
-        "vanished_count": len(vanished_rows),
-        "vanished_rows": vanished_rows,
-        "unknown_context_count": len(unknown_context_rows),
-        "unknown_context_rows": unknown_context_rows,
-        "spearman_sens_all": spearman_sens_all,
-        "spearman_sens_cli": spearman_sens_cli,
-        "top10_by_final": top10,
-        "named_deps": named_rows,
-        "named_present": named_present,
+        "applicability_counts": dict(applic_counts),
+        # Advisory level
+        "spearman_v1_cvss_adv": spearman_v1_cvss_adv,
+        "overlap_v1_cvss_adv": overlap_v1_cvss_adv,
+        "n_cvss_adv": len(by_cvss_adv),
+        "spearman_pkg_cvss_adv": spearman_pkg_cvss_adv,
+        "overlap_pkg_cvss_adv": overlap_pkg_cvss_adv,
+        "n_pkg_cvss_adv": len(pkg_cvss_rows_adv),
+        # Dependency level
+        "spearman_v1_cvss_dep": spearman_v1_cvss_dep,
+        "overlap_v1_cvss_dep": overlap_v1_cvss_dep,
+        "n_cvss_dep": len(by_cvss_dep),
+        "spearman_pkg_cvss_dep": spearman_pkg_cvss_dep,
+        "overlap_pkg_cvss_dep": overlap_pkg_cvss_dep,
+        "n_pkg_cvss_dep": len(pkg_cvss_dep),
+        # Tie-aware
+        "cutoff_v1": cutoff_v1,
+        "tied_v1": tied_v1,
+        "kev_rank_v1": kev_rank_v1,
+        "cutoff_pkg": cutoff_pkg,
+        "tied_pkg": tied_pkg,
+        "kev_rank_pkg": kev_rank_pkg,
+        # Named deps
+        "xcrypto_ssh_rows": xcrypto_ssh_rows,
+        "docker_rows": docker_rows,
+        # Distribution
         "bucket_counts": bucket_counts,
+        # Top 10 by final (v1)
+        "top10_v1": sorted(distinct, key=lambda r: -r["final_score"])[:10],
+        # Top 10 by pkg_level
+        "top10_pkg": sorted(
+            distinct, key=lambda r: -(r["pkg_level_score"] or 0.0)
+        )[:10],
     }
+
+
+# ---------------------------------------------------------------------------
+# Report
+# ---------------------------------------------------------------------------
+
+def _print_report(result: dict[str, Any]) -> None:
+    sid = result["scan_id"]
+    print(f"\n=== Scan {sid} risk evaluation ===")
+    print(f"Distinct advisories: {result['distinct_count']}")
+    print(f"Distinct dependency versions: {result['dep_count']}")
+    print(f"Severity basis counts: {dict(result['severity_basis_counts'])}")
+    print(f"Applicability counts: {dict(result['applicability_counts'])}")
+
+    print("\n--- Advisory level: Spearman vs CVSS-only ---")
+    print("v1 final vs cvss-only:")
+    print(_corr_line("", result["spearman_v1_cvss_adv"]))
+    print(
+        _overlap_line(
+            "Top-10 overlap v1 vs cvss-only",
+            result["overlap_v1_cvss_adv"],
+            10,
+            result["n_cvss_adv"],
+        )
+    )
+    print("pkg_level vs cvss-only:")
+    print(_corr_line("", result["spearman_pkg_cvss_adv"]))
+    print(
+        _overlap_line(
+            "Top-10 overlap pkg_level vs cvss-only",
+            result["overlap_pkg_cvss_adv"],
+            10,
+            result["n_pkg_cvss_adv"],
+        )
+    )
+
+    print("\n--- Dependency-version level: Spearman vs CVSS-only ---")
+    print("v1 final vs cvss-only:")
+    print(_corr_line("", result["spearman_v1_cvss_dep"]))
+    print(
+        _overlap_line(
+            "Top-10 overlap v1 vs cvss-only",
+            result["overlap_v1_cvss_dep"],
+            10,
+            result["n_cvss_dep"],
+        )
+    )
+    print("pkg_level vs cvss-only:")
+    print(_corr_line("", result["spearman_pkg_cvss_dep"]))
+    print(
+        _overlap_line(
+            "Top-10 overlap pkg_level vs cvss-only",
+            result["overlap_pkg_cvss_dep"],
+            10,
+            result["n_pkg_cvss_dep"],
+        )
+    )
+
+    print("\n--- Tie-aware top 10 ---")
+    print(f"v1: cutoff={result['cutoff_v1']:.3f}, {len(result['tied_v1'])} at/above cutoff")
+    print(f"  Rank of first KEV: {result['kev_rank_v1']}")
+    print(f"pkg_level: cutoff={result['cutoff_pkg']:.3f}, {len(result['tied_pkg'])} at/above cutoff")
+    print(f"  Rank of first KEV: {result['kev_rank_pkg']}")
+
+    print("\n--- x/crypto/ssh rows ---")
+    if result["xcrypto_ssh_rows"]:
+        for r in sorted(result["xcrypto_ssh_rows"], key=lambda x: -x["final_score"]):
+            print(
+                f"  {r['package_name']}@{r['version']} adv={r['advisory_key']} "
+                f"v1_final={r['final_score']:.3f} pkg_level={r['pkg_level_score']} "
+                f"cvss={r['cvss_score']} applic={r['pkg_applicability']} kev={r['is_kev']}"
+            )
+    else:
+        print("  none")
+
+    print("\n--- docker/docker rows ---")
+    if result["docker_rows"]:
+        for r in sorted(result["docker_rows"], key=lambda x: -x["final_score"]):
+            print(
+                f"  {r['package_name']}@{r['version']} adv={r['advisory_key']} "
+                f"v1_final={r['final_score']:.3f} pkg_level={r['pkg_level_score']} "
+                f"cvss={r['cvss_score']} applic={r['pkg_applicability']} kev={r['is_kev']}"
+            )
+    else:
+        print("  none")
+
+    print("\n--- Final score distribution (all distinct advisories) ---")
+    for lo, hi, count in result["bucket_counts"]:
+        print(f"  [{lo:.0f}, {hi:.0f}): {count}")
+
+    print("\n--- Top 10 by v1 final score ---")
+    for i, r in enumerate(result["top10_v1"], 1):
+        print(
+            f"  {i:2d}. {r['package_name']}@{r['version']} "
+            f"adv={r['advisory_key']} v1={r['final_score']:.3f} "
+            f"pkg={r['pkg_level_score']} cvss={r['cvss_score']} "
+            f"applic={r['pkg_applicability']} kev={r['is_kev']}"
+        )
+
+    print("\n--- Top 10 by pkg_level score ---")
+    for i, r in enumerate(result["top10_pkg"], 1):
+        print(
+            f"  {i:2d}. {r['package_name']}@{r['version']} "
+            f"adv={r['advisory_key']} pkg={r['pkg_level_score']} "
+            f"v1={r['final_score']:.3f} cvss={r['cvss_score']} "
+            f"applic={r['pkg_applicability']} kev={r['is_kev']}"
+        )
 
 
 def main() -> None:
@@ -396,86 +526,6 @@ def main() -> None:
             _print_report(result)
     finally:
         db.close()
-
-
-def _print_report(result: dict[str, Any]) -> None:
-    sid = result["scan_id"]
-    print(f"\n=== Scan {sid} risk evaluation ===")
-    print(f"Distinct advisories: {result['distinct_count']}")
-    print(f"Severity basis counts: {dict(result['severity_basis_counts'])}")
-
-    print("Spearman final vs cvss-only (real CVSS only):")
-    print(_corr_line("", result["spearman_cvss_only"]))
-    print("Spearman final vs cvss-only (including label estimates):")
-    print(_corr_line("", result["spearman_all"]))
-    o = result["overlap_cvss"]
-    print(
-        _overlap_line("Top-10 overlap final vs cvss-only", o[0], o[1], result["n_cvss_overlap"])
-    )
-
-    print("Hub-free analysis:")
-    print(f"  Findings whose roles ALL vanish without hubs: {result['vanished_count']}")
-    for r in result["vanished_rows"]:
-        print(
-            f"    vanished: {r['package_name']}@{r['version']} adv={r['advisory_key']}"
-        )
-    print(f"  Unknown-context findings (not reached / not Go): {result['unknown_context_count']}")
-    for r in result["unknown_context_rows"]:
-        print(
-            f"    unknown: {r['package_name']}@{r['version']} adv={r['advisory_key']}"
-        )
-    print("  Spearman final vs hub-free (vanished excluded):")
-    print(_corr_line("", result["spearman_hf_excl"]))
-    o = result["overlap_hf_excl"]
-    n_hf_excl = result["spearman_hf_excl"][1] if result["spearman_hf_excl"][0] is not None else 0
-    print(
-        _overlap_line("  Top-10 overlap final vs hub-free (excl)", o[0], o[1], n_hf_excl)
-    )
-    print("  Spearman final vs hub-free (vanished given C=0.5):")
-    print(_corr_line("", result["spearman_hf_incl"]))
-    o = result["overlap_hf_incl"]
-    n_hf_incl = result["spearman_hf_incl"][1] if result["spearman_hf_incl"][0] is not None else 0
-    print(
-        _overlap_line("  Top-10 overlap final vs hub-free (incl C=0.5)", o[0], o[1], n_hf_incl)
-    )
-
-    print("Sensitivity analysis:")
-    print("  (i) all role weights = 1.0:")
-    print(_corr_line("", result["spearman_sens_all"]))
-    print("  (ii) default weights with cli_tooling = 1.0:")
-    print(_corr_line("", result["spearman_sens_cli"]))
-
-    print("\nFinal score distribution (all distinct advisories):")
-    for lo, hi, count in result["bucket_counts"]:
-        print(f"  [{lo:.0f}, {hi:.0f}): {count}")
-
-    print("\nTop 10 by final score:")
-    for i, r in enumerate(result["top10_by_final"], 1):
-        print(
-            f"  {i:2d}. {r['package_name']}@{r['version']} "
-            f"adv={r['advisory_key']} final={r['final_score']:.3f} "
-            f"cvss={r['cvss_score']} basis={r['severity_basis']} "
-            f"S={r['s_component']:.3f} C={r['c_component']:.3f} "
-            f"kev={r['is_kev']}"
-        )
-
-    print("\nNamed dependencies (substring match):")
-    if result["named_present"]:
-        for nd in sorted(result["named_present"]):
-            rows_for = [r for r in result["named_deps"] if _named_dep_match(r["package_name"]) == nd]
-            for r in rows_for:
-                print(
-                    f"  {nd}: {r['package_name']}@{r['version']} "
-                    f"adv={r['advisory_key']} final={r['final_score']:.3f} "
-                    f"cvss={r['cvss_score']} basis={r['severity_basis']} "
-                    f"kev={r['is_kev']} hub_free={r['hub_free_score']}"
-                )
-    else:
-        print("  none present")
-
-    missing = [nd for nd in NAMED_DEPS if nd not in result["named_present"]]
-    if missing:
-        print("  not present:", ", ".join(missing))
 
 
 if __name__ == "__main__":

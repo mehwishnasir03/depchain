@@ -589,18 +589,15 @@ def list_exposure(
 
 
 def _run_risk_in_background(scan_id: int) -> None:
-    """Score risks on a fresh session, outside the request's session."""
-    db = SessionLocal()
+    """Score risks on a fresh session, outside the request's session.
+
+    assign_risk opens its own DB session and reads the go graph first, so no
+    session is held across the Docker call.
+    """
     try:
-        scan = db.get(Scan, scan_id)
-        if scan is None:
-            logger.error("Scan %s vanished before risk scoring", scan_id)
-            return
-        risk_engine.assign_risk(db, scan)
+        risk_engine.assign_risk(scan_id=scan_id)
     except Exception:  # noqa: BLE001 - never let a background task escape
         logger.exception("Unhandled error running risk scoring for scan %s", scan_id)
-    finally:
-        db.close()
 
 
 @router.post("/scans/{scan_id}/risk", response_model=RiskScanAccepted)

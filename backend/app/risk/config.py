@@ -48,6 +48,12 @@ ROLE_WEIGHTS: dict[str, float] = {
 # a neutral 0.5 context.
 CONTEXT_UNKNOWN = 0.5
 
+# --- Context component for advisories whose affected package is named only as
+# a module root with no compiled import path in the go list graph.
+# Unvalidated assumption: an advisory whose affected package is not compiled in
+# this release gets no structural context at all.
+NOT_COMPILED_CONTEXT = 0.0
+
 # --- Final-score formula constants.
 # final = 10 * S * (0.5 + 0.5 * C), clipped to [0, 10].
 # Unvalidated assumption: the 0.5 + 0.5*C blend gives unknown context a
