@@ -48,7 +48,7 @@ step "4. Dependencies sitting in the consensus zone (first 5)"
 get "/scans/$SCAN/exposure?role=consensus&min_exposure=1&limit=5" | python3 -c '
 import sys, json
 d = json.load(sys.stdin)
-print("Reached dependencies in this scan:", d.get("total"), "| direct:", d.get("direct_count"))
+print("Dependencies at distance 1 from consensus:", d.get("total"), "| direct:", d.get("direct_count"))
 for e in d.get("entries", [])[:5]:
     roles = sorted(e.get("roles", []), key=lambda r: -r.get("exposure", 0))[:3]
     txt = ", ".join("%s %.2f" % (r.get("role"), r.get("exposure", 0)) for r in roles)
