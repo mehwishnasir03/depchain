@@ -1,46 +1,59 @@
 # DepChain Architecture
 
-DepChain is a security research tool for discovering and analyzing dependency
-chains across blockchain node runtimes (Geth, Besu, Solana Agave, and Bitcoin
-Core) and their software supply chains.
+DepChain analyses the dependency supply chain of blockchain node clients
+(Geth, Besu, Solana Agave) and ranks vulnerable dependencies by their role and
+exposure inside the node.
 
-## Component Overview
+## Components
 
 ```
-┌─────────────┐    ┌────────────────────────────────────────────┐
-│   Frontend  │    │                    Backend                 │
-│  (React/TS) │◄──►│  FastAPI + SQLAlchemy + Alembic + Postgres │
-└─────────────┘    │                                            │
-                   │  ┌─ clients/   node RPC / runtime clients  │
-                   │  ├─ sbom/      SBOM generation/parsing     │
-                   │  ├─ vuln/      vulnerability scanning       │
-                   │  ├─ graph/     dependency graph extraction │
-                   │  ├─ taxonomy/  vuln taxonomy classification│
-                   │  ├─ risk/      risk scoring               │
-                   │  ├─ sandbox/   isolated analysis execution│
-                   │  └─ schemas/   pydantic request/response   │
-                   └────────────────────────────────────────────┘
+ Client (curl / Swagger / dashboard, planned)
+        |
+   FastAPI backend  --- PostgreSQL 16 (SQLAlchemy 2, Alembic)
+        |
+   Pipeline modules (backend/app/pipeline)
+        |
+   Docker daemon --> sandboxed scanner containers (scanner_sandbox/*)
 ```
 
-## Repo Layout
+## Pipeline stages
 
-- `backend/` — Python/FastAPI service (Poetry-managed).
-- `frontend/` — Vite + React + TypeScript SPA.
-- `research/` — notebooks and datasets for analysis.
-- `docs/` — architecture, risk methodology, threat model, database, evaluation.
-- `scripts/` — operational / ad-hoc automation.
+| Stage | Module | Output |
+|---|---|---|
+| Release discovery | `adapters/{geth,besu,solana_agave}.py` | releases per client |
+| Fetch | `pipeline/fetch.py` | source checkout (sandboxed) |
+| SBOM | `pipeline/sbom.py`, `parse_sbom.py` | CycloneDX components |
+| Go import graph | `pipeline/go_graph.py` | depth, direct/indirect, import edges |
+| Vulnerability match | `pipeline/vuln_match.py`, `osv_client.py`, `enrich.py`, `cvss.py` | findings (OSV, CVSS, EPSS, KEV) |
+| Zones and exposure | `pipeline/structure.py`, `taxonomy/*.json` | role and exposure per dependency |
+| Risk | `pipeline/risk_engine.py`, `risk/scoring.py` | risk score per finding |
+| Reachability (WIP) | `pipeline/reachability.py` | govulncheck cross-check |
 
-## Guiding Principles
+## API (FastAPI)
 
-- No new frameworks, ORMs, or major libraries without explicit approval.
-- Database access via SQLAlchemy; migrations via Alembic.
-- Node-client abstractions live in `backend/app/clients/`.
-- Analysis logic is separated from HTTP concerns.
+- `GET /clients`, `GET /clients/{slug}`
+- `GET /clients/{slug}/releases`, `POST /clients/{slug}/releases/discover`
+- `POST /releases/{id}/fetch`, `GET /scans/{id}`
+- `POST /scans/{id}/sbom`, `GET /scans/{id}/dependencies`
+- `POST /scans/{id}/vulnerabilities`, `GET /scans/{id}/findings`
+- `POST /scans/{id}/structure`, `GET /scans/{id}/exposure`
+- `POST /scans/{id}/risk`, `GET /scans/{id}/risk`
+- `POST /scans/{id}/reachability`, `GET /scans/{id}/reachability` (work in progress)
 
-## Phases
+Long operations run as background tasks. The scan row is the source of truth for
+progress.
 
-1. **Phase 1 (current):** Repository scaffolding, build manifests, and dev
-   environment (Postgres via Docker Compose). No application logic yet.
-2. **Later phases:** database models, API endpoints, SBOM scanning,
-   vulnerability scanning, graph extraction, taxonomy, risk scoring, and
-   frontend pages.
+## Sandbox
+
+Downloaded source is untrusted. The backend asks the Docker daemon to start a
+separate scanner container (non-root, all capabilities dropped, read-only root
+filesystem, no-new-privileges, memory and pids limits). Untrusted code never
+runs inside the backend container.
+
+## Repository layout
+
+- `backend/` FastAPI service, pipeline, tests
+- `scanner_sandbox/` sandbox images (fetch, sbom, gomod, govulncheck)
+- `frontend/` placeholder for the planned dashboard
+- `research/` notebooks and datasets (placeholders)
+- `docs/` documentation
