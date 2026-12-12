@@ -6,7 +6,7 @@ Agave), matches them to known vulnerabilities, and scores risk using the
 dependency's **functional role** inside the node and its **structural exposure**,
 not severity alone.
 
-FYP, BS Cyber Security, MUET Jamshoro (Group 15).
+Team: Mehwish Naz (lead), Bushra Laraib, Altaf Younis. Department of Cyber Security, Mehran University of Engineering and Technology (MUET), Jamshoro, Pakistan.
 
 ## Status
 
@@ -15,10 +15,27 @@ FYP, BS Cyber Security, MUET Jamshoro (Group 15).
 | Geth pipeline (fetch, SBOM, import graph, OSV match, EPSS/KEV) | Working end to end |
 | Role zones and exposure | Done for Geth (three version layouts) |
 | Risk score v1 (`depchain-risk-v1`, tag `formula-v1-frozen`) | Built, with a package-level variant |
-| Reachability cross-check with govulncheck | Work in progress (known issue, see below) |
+| Reachability cross-check with govulncheck | Experimental, on branch [`reachability-experimental`](https://github.com/mehwishnasir03/depchain/tree/reachability-experimental) |
 | Besu and Solana Agave | Release discovery only |
 | Historical CVE backtest, AUC / precision@k evaluation | Planned |
 | Web dashboard | Planned (REST API + Swagger exist) |
+| Deployment on Huawei Cloud (ECS, RDS for PostgreSQL, DCS for Redis) | Planned |
+| AI risk explanations via Huawei Cloud ModelArts Studio (MaaS), citing stored evidence only | Planned |
+
+## Results so far (Geth v1.10.26)
+
+| Measure | Result |
+|---|---|
+| Dependencies found | 100 (62 direct, 38 indirect) |
+| Findings / distinct advisories | 135 findings, merged into 78 distinct advisories |
+| Advisories in code compiled into the release | 27 confirmed; 33 in packages not compiled in; 18 without package data, kept as unknown |
+| govulncheck (Go's official reachability tool) | 4 reachable advisories for `./cmd/geth` vs 22 for the whole repository |
+| Example false alarm | 22 advisories in `golang.org/x/crypto/ssh` (CVSS up to 10.0), reached only by the side tool `cmd/puppeth`; none reachable from the main Geth binary |
+| Geth's own packages mapped to role zones | 152 of 179 (84.9%) |
+| Automated tests | 335 passing |
+
+Role weights in the score are documented assumptions, not measured values, and
+the score has not yet been validated against historical incidents.
 
 ## Quick start (Docker, WSL or Linux)
 
@@ -40,9 +57,10 @@ docker compose exec backend python -m pytest -q \
 
 Expected: `335 passed, 3 skipped`.
 
-Known issue: the reachability and oracle test files are unfinished. Running the
-full suite together also makes `tests/test_releases_api.py` error, although it
-passes on its own. This is tracked for Semester 8.
+The two `--ignore` flags only matter on the `reachability-experimental` branch,
+where the unfinished reachability and oracle test files live. Running them
+together with the rest makes `tests/test_releases_api.py` error, although it
+passes on its own. This is a known issue we are fixing.
 
 ## Demo
 
