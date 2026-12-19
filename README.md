@@ -20,7 +20,7 @@ Team: Mehwish Naz (lead), Bushra Laraib, Altaf Younis. Department of Cyber Secur
 | Historical CVE backtest, AUC / precision@k evaluation | Planned |
 | Web dashboard | Planned (REST API + Swagger exist) |
 | Deployment on Huawei Cloud (ECS, RDS for PostgreSQL, DCS for Redis) | Planned |
-| AI risk explanations via Huawei Cloud ModelArts Studio (MaaS), citing stored evidence only | Planned |
+| AI risk explanations, citing stored evidence only (`docs/ai-explanations.md`) | Built and tested with a fake endpoint; needs an LLM endpoint (planned: Huawei Cloud ModelArts Studio) |
 
 ## Results so far (Geth v1.10.26)
 
@@ -55,7 +55,7 @@ docker compose exec backend python -m pytest -q \
   --ignore=tests/test_reachability.py --ignore=tests/test_oracle_eval.py
 ```
 
-Expected: `335 passed, 3 skipped`.
+Expected: `362 passed, 3 skipped`.
 
 The two `--ignore` flags only matter on the `reachability-experimental` branch,
 where the unfinished reachability and oracle test files live. Running them
@@ -87,6 +87,7 @@ This prints health, clients, the scan, exposure and the highest risk findings.
 - `backend/app/api/` FastAPI routes (clients, releases, scans)
 - `backend/scripts/` reports and evaluation helpers
 - `scanner_sandbox/` Dockerfiles for the sandboxed scanner images
-- `docs/` architecture, database, risk methodology, threat model, evaluation
+- `backend/app/ai/` AI explanations: facts, prompt, verifier, model client
+- `docs/` architecture, database, risk methodology, threat model, evaluation, AI explanations
 
 See `docs/` for details.

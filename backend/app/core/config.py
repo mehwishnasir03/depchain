@@ -15,5 +15,17 @@ class Settings(BaseSettings):
     # Leave unset (or empty) to call GitHub anonymously with the lower limit.
     GITHUB_TOKEN: str | None = None
 
+    # Optional AI explanations (off unless all three are set). Any
+    # OpenAI-compatible chat-completions endpoint works, for example Huawei
+    # Cloud ModelArts Studio (MaaS). LLM_BASE_URL is the base that
+    # "/chat/completions" is appended to.
+    LLM_BASE_URL: str | None = None
+    LLM_API_KEY: str | None = None
+    LLM_MODEL: str | None = None
+    LLM_TIMEOUT_SECONDS: float = 60.0
+    # Ask the endpoint for a JSON object reply. Turn off if a model rejects
+    # the response_format parameter.
+    LLM_JSON_MODE: bool = True
+
 
 settings = Settings()

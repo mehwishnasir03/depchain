@@ -230,3 +230,34 @@ class Evidence(Base):
     )
     evidence_type: Mapped[str] = mapped_column(Text, nullable=False)
     content: Mapped[dict] = mapped_column(JSONB, nullable=False)
+
+
+class AiExplanation(Base):
+    """A language-model note about one finding, kept with what it was given.
+
+    Only ``status == 'accepted'`` notes are shown as explanations. Rejected or
+    failed attempts are kept for audit. This table never feeds back into any
+    score.
+    """
+
+    __tablename__ = "ai_explanations"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    scan_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("scans.id"), nullable=False, index=True
+    )
+    finding_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("findings.id"), nullable=False
+    )
+    status: Mapped[str] = mapped_column(Text, nullable=False)
+    summary: Mapped[Optional[str]] = mapped_column(Text)
+    cited_fact_ids: Mapped[list] = mapped_column(JSONB, nullable=False)
+    facts: Mapped[list] = mapped_column(JSONB, nullable=False)
+    rejection_reason: Mapped[Optional[str]] = mapped_column(Text)
+    model: Mapped[str] = mapped_column(Text, nullable=False)
+    prompt_version: Mapped[str] = mapped_column(Text, nullable=False)
+    input_sha256: Mapped[str] = mapped_column(Text, nullable=False)
+    raw_response: Mapped[Optional[dict]] = mapped_column(JSONB)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
