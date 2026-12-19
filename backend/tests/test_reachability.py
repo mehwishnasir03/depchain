@@ -286,3 +286,50 @@ def test_api_shows_a_run_by_pattern(client, fetched_scan):
     assert body["total"] == 2 and body["symbol_level_count"] == 2
     empty = client.get(f"/scans/{sid}/reachability?pattern=./cmd/geth").json()
     assert empty["total"] == 0
+
+
+# --- review fixes: stale state, concurrency, out-of-memory -----------------
+
+def test_old_single_run_fields_are_dropped_on_a_new_run(fetched_scan):
+    sid = fetched_scan()
+    db = SessionLocal()
+    scan = db.get(Scan, sid)
+    scan.config_json = {"govulncheck": {"status": "succeeded", "results": {},
+                                        "warnings": ["govulncheck unavailable: old"],
+                                        "started_at": "2026-11-27T10:43:43+00:00"}}
+    db.commit(); db.close()
+    reachability.assign_reachability(sid, docker_client=FakeDocker(image=False))
+    state = _state(sid)
+    assert "started_at" not in state and "results" not in state
+    assert state["status"] == "unavailable"
+
+
+def test_out_of_memory_kill_gives_a_memory_hint(fetched_scan):
+    sid = fetched_scan()
+    reachability.assign_reachability(sid, docker_client=FakeDocker(code=137),
+                                     vulndb_transport=_db_zip_transport())
+    assert "out of memory" in _state(sid)["failure_reason"]
+
+
+def test_each_pattern_gets_its_own_container_name():
+    assert reachability.container_name(7, "./...") != reachability.container_name(7, "./cmd/geth")
+
+
+def test_running_check_and_stale_runs():
+    from datetime import datetime, timedelta, timezone
+    now = datetime.now(timezone.utc)
+    fresh = {"status": "running", "updated_at": now.isoformat()}
+    stale = {"status": "running", "updated_at": (now - timedelta(hours=2)).isoformat()}
+    assert reachability.is_running(fresh, now) and not reachability.is_running(stale, now)
+    assert not reachability.is_running({"status": "succeeded"}, now)
+
+
+def test_api_refuses_a_second_run_while_one_is_running(client, fetched_scan):
+    from datetime import datetime, timezone
+    sid = fetched_scan()
+    db = SessionLocal()
+    scan = db.get(Scan, sid)
+    scan.config_json = {"govulncheck": {"status": "running",
+                                        "updated_at": datetime.now(timezone.utc).isoformat()}}
+    db.commit(); db.close()
+    assert client.post(f"/scans/{sid}/reachability?pattern=./cmd/geth").status_code == 409

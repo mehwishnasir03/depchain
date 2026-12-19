@@ -847,6 +847,11 @@ def start_reachability(
             ),
         )
 
+    if reachability.is_running(reachability.reachability_state(scan)):
+        raise HTTPException(
+            status_code=409,
+            detail=f"govulncheck is already running for scan {scan_id}; wait for it to finish",
+        )
     background.add_task(_run_reachability_in_background, scan_id, pattern)
     logger.info("Queued reachability analysis for scan %s", scan_id)
     return ReachabilityScanAccepted(

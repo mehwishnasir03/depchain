@@ -27,5 +27,10 @@ class Settings(BaseSettings):
     # the response_format parameter.
     LLM_JSON_MODE: bool = True
 
+    # Memory limit for the govulncheck sandbox. Whole-repository symbol scans
+    # of a large node client are memory-hungry; exit code 137 means the
+    # container was killed, usually for running out of memory.
+    GOVULNCHECK_MEMORY_LIMIT: str = "6g"
+
 
 settings = Settings()

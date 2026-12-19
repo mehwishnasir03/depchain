@@ -28,12 +28,15 @@ re-running replaces them.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 from datetime import datetime, timezone
 from typing import Any
 
 from sqlalchemy.orm import Session
+
+from app.core.config import settings
 
 from app.db.models import Scan
 from app.db.session import SessionLocal
@@ -50,7 +53,6 @@ REACHABILITY_STATUS_FAILED = "failed"
 
 GOVULNCHECK_IMAGE = "depchain-govulncheck:latest"
 GOVULNCHECK_TIMEOUT_SECONDS = 900
-GOVULNCHECK_MEMORY_LIMIT = "4g"
 GOVULNCHECK_PIDS_LIMIT = 256
 GOVULNCHECK_UID = 65532
 DEFAULT_PATTERN = "./..."
@@ -212,12 +214,29 @@ def container_kwargs(scan_id: int, pattern: str) -> dict[str, Any]:
         security_opt=["no-new-privileges"],
         read_only=True,
         tmpfs={"/tmp": f"rw,size=512m,uid={GOVULNCHECK_UID},gid={GOVULNCHECK_UID}"},
-        mem_limit=GOVULNCHECK_MEMORY_LIMIT,
+        mem_limit=settings.GOVULNCHECK_MEMORY_LIMIT,
         pids_limit=GOVULNCHECK_PIDS_LIMIT,
         network_mode="none",
         working_dir="/src/repo",
         labels={"depchain.step": "govulncheck"},
     )
+
+
+def container_name(scan_id: int, pattern: str) -> str:
+    """One container per (scan, pattern), so two patterns never replace each other."""
+    return f"depchain-govulncheck-{scan_id}-{hashlib.sha1(pattern.encode()).hexdigest()[:8]}"
+
+
+def is_running(state: dict[str, Any], now: datetime | None = None) -> bool:
+    """True while a run is in progress (a run older than its timeout counts as dead)."""
+    if state.get("status") != REACHABILITY_STATUS_RUNNING:
+        return False
+    try:
+        updated = datetime.fromisoformat(state.get("updated_at"))
+    except (TypeError, ValueError):
+        return False
+    now = now or datetime.now(timezone.utc)
+    return (now - updated).total_seconds() < GOVULNCHECK_TIMEOUT_SECONDS + 300
 
 
 def _ensure_image(docker_client: Any) -> None:
@@ -232,7 +251,7 @@ def _ensure_image(docker_client: Any) -> None:
 
 def run_govulncheck(scan_id: int, pattern: str, docker_client: Any) -> str:
     """Run the analysis container; return its JSON stdout."""
-    name = f"depchain-govulncheck-{scan_id}"
+    name = container_name(scan_id, pattern)
     try:
         docker_client.containers.get(name).remove(force=True)
     except Exception:  # noqa: BLE001 - no stale container
@@ -255,7 +274,11 @@ def run_govulncheck(scan_id: int, pattern: str, docker_client: Any) -> str:
         if code not in (0, 3):  # 3 = vulnerabilities found (text mode); JSON mode exits 0
             stderr = container.logs(stdout=False, stderr=True).decode("utf-8", errors="replace")
             hint = ""
-            if "GOPROXY=off" in stderr or "module lookup disabled" in stderr:
+            if code == 137:
+                hint = (f" (the container was killed, usually for running out of memory: "
+                        f"limit is {settings.GOVULNCHECK_MEMORY_LIMIT}; raise "
+                        f"GOVULNCHECK_MEMORY_LIMIT or the memory given to Docker/WSL)")
+            elif "GOPROXY=off" in stderr or "module lookup disabled" in stderr:
                 hint = " (modules missing from the cache: run POST /scans/{id}/structure first)"
             raise ReachabilityError(
                 f"govulncheck exited with code {code}{hint}: {stderr[-LOG_TAIL_CHARS:]}"
@@ -271,6 +294,22 @@ def run_govulncheck(scan_id: int, pattern: str, docker_client: Any) -> str:
 # ---------------------------------------------------------------------------
 # Phase
 # ---------------------------------------------------------------------------
+
+_SUMMARY_KEYS = ("results", "counts", "tool_version", "db_last_modified", "warnings")
+
+
+def _kept(previous: dict[str, Any]) -> dict[str, Any]:
+    """What survives a new run: earlier successful runs and their summary.
+
+    Anything else (old warnings, an old failure reason, fields from the older
+    single-run format) is dropped so it cannot be mistaken for the new run.
+    """
+    runs = previous.get("runs") or {}
+    kept: dict[str, Any] = {"runs": runs} if runs else {}
+    if DEFAULT_PATTERN in runs:
+        kept.update({k: runs[DEFAULT_PATTERN].get(k) for k in _SUMMARY_KEYS})
+    return kept
+
 
 def _save(db: Session, scan: Scan, state: dict[str, Any]) -> None:
     config_json = dict(scan.config_json or {})
@@ -293,14 +332,13 @@ def assign_reachability(
         scan = db.get(Scan, scan_id)
         if scan is None:
             return None
-        previous = reachability_state(scan)
-        runs = dict(previous.get("runs") or {})
+        kept = _kept(reachability_state(scan))
         if scan.status != fetch.STATUS_SUCCEEDED:
-            state = {**previous, "status": REACHABILITY_STATUS_FAILED, "updated_at": _now(),
+            state = {**kept, "status": REACHABILITY_STATUS_FAILED, "updated_at": _now(),
                      "failure_reason": f"scan {scan_id} is '{scan.status}'; a succeeded fetch is required"}
             _save(db, scan, state)
             return state
-        _save(db, scan, {**previous, "status": REACHABILITY_STATUS_RUNNING,
+        _save(db, scan, {**kept, "status": REACHABILITY_STATUS_RUNNING,
                          "pattern": pattern, "updated_at": _now()})
     finally:
         db.close()
@@ -327,10 +365,10 @@ def assign_reachability(
     db = SessionLocal()
     try:
         scan = db.get(Scan, scan_id)
-        previous = reachability_state(scan)
-        runs = dict(previous.get("runs") or {})
+        kept = _kept(reachability_state(scan))
+        runs = dict(kept.get("runs") or {})
         if error is not None:
-            state = {**previous, "status": REACHABILITY_STATUS_UNAVAILABLE,
+            state = {**kept, "status": REACHABILITY_STATUS_UNAVAILABLE,
                      "pattern": pattern, "updated_at": _now(),
                      "failure_reason": error[:8000], "warnings": warnings}
             _save(db, scan, state)
@@ -356,8 +394,7 @@ def assign_reachability(
             "pattern": pattern,
             "runs": runs,
             # The whole-repository run is the one other tools read.
-            **({k: runs[DEFAULT_PATTERN][k] for k in ("results", "counts", "tool_version",
-                                                       "db_last_modified", "warnings")}
+            **({k: runs[DEFAULT_PATTERN].get(k) for k in _SUMMARY_KEYS}
                if DEFAULT_PATTERN in runs else {}),
         }
         _save(db, scan, state)
