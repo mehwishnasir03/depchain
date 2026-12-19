@@ -21,7 +21,7 @@ Innovation Competition entry is selected.
 | 1 | Geth pipeline: fetch, SBOM, OSV/EPSS/KEV, role zones, score v1 | Base | Done |
 | 2 | AI risk explanations, evidence-grounded (`docs/ai-explanations.md`) | Plain-English answers for operators | Done (M1) |
 | 3 | Upgrade advisor: `GET /scans/{a}/compare/{b}` | Operators' "should I upgrade?" question | Done (M2) |
-| 4 | govulncheck reachability: make the live step run (branch `reachability-experimental`) | Strongest evidence should run, not only offline | Next |
+| 4 | govulncheck reachability: offline database, no-network sandbox, real JSON parsing | Strongest evidence should run | Built (M3); live run to be confirmed on Geth |
 | 5 | Solana Agave (Rust, Cargo.lock), then Hyperledger Besu (Java, Gradle) scanning | Multi-client comparison | Planned |
 | 6 | AI role classifier, checked against the hand-made Geth zones | Role zones for new clients without hand-writing | Planned |
 | 7 | Validation: backtest on past incidents; comparison with OSV-Scanner and govulncheck | Shows the score helps, not only that it runs | Planned |

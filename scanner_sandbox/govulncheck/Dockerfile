@@ -2,9 +2,10 @@
 #
 # govulncheck reports known vulnerabilities in Go dependencies and, unlike
 # Syft, can tell us which functions are actually reachable (symbol-level
-# analysis). It needs the network to fetch the vulnerability database from
-# vuln.go.dev, so it cannot use network_mode "none". It is still run with no
-# capabilities, a read-only root filesystem and an ephemeral writable tmpfs.
+# analysis). DepChain runs it with NO network: the backend copies the Go
+# vulnerability database (vuln.go.dev/vulndb.zip) into a volume mounted at
+# /vulndb, and modules come read-only from the shared module cache. It also
+# runs with no capabilities, a read-only root filesystem and a small tmpfs.
 #
 # Pinned to the Go release that Geth v1.17.x declares in its go directive.
 FROM golang:1.25.0-alpine3.22

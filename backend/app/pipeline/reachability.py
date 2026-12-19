@@ -1,85 +1,81 @@
-"""Reachability pipeline: idempotent per-scan govulncheck evaluation.
+"""Reachability: which known Go vulnerabilities does the node's code actually call?
 
-Runs the govulncheck container over a scan's source volume to determine which
-OSV-listed vulnerabilities are actually reachable (module / package / symbol
-level). Writes results to ``scans.config_json['govulncheck']``.
+Runs Go's official ``govulncheck`` (source mode, symbol level) over a scan's
+fetched source tree, as independent evidence beside DepChain's own score.
 
-The container is launched FIRST (Docker call, no DB session held); only
-afterwards is a fresh DB session opened, so no DB session is held across the
-Docker call. ``metadata`` exists for API-compatibility with other pipeline
-steps but is unused by govulncheck (it reads its own go.mod).
+How it runs (offline and sandboxed):
 
-If Docker or the govulncheck run is unavailable, the step still succeeds with
-an empty result set and a warning -- it never fails because of the sandbox.
+1. ``vulndb.sync`` downloads the Go vulnerability database zip and copies it
+   into a Docker volume. If the download fails but an earlier copy exists, that
+   copy is used and a warning is recorded.
+2. The govulncheck container runs with **no network**, a read-only root file
+   system, no capabilities, ``no-new-privileges``, memory/PID/time limits, and
+   ``-db file:///vulndb``. Go modules come from the shared module cache that the
+   import-graph step already filled (``GOPROXY=off``): run the structure step
+   first.
 
-Never leaves the phase in ``running``: on any error it records ``failed``.
+govulncheck's JSON has no "level" field. Following its documentation, the
+level of a finding is read from the first frame of its trace: a function means
+"symbol" (the vulnerable code is called), a package without a function means
+"package" (imported, not called), and a module alone means "module" (required,
+not imported). Each advisory keeps its highest level.
+
+If govulncheck cannot run, the phase is recorded as ``unavailable`` with the
+reason, and no results are stored: "could not check" is never shown as
+"nothing reachable". Results go to ``scans.config_json['govulncheck']``;
+re-running replaces them.
 """
 
 from __future__ import annotations
 
-import io
 import json
 import logging
-from collections import defaultdict
 from datetime import datetime, timezone
 from typing import Any
 
 from sqlalchemy.orm import Session
 
-from app.db.models import (
-    Dependency,
-    DependencyVersion,
-    Finding,
-    Release,
-    Scan,
-    Vulnerability,
-)
+from app.db.models import Scan
 from app.db.session import SessionLocal
-from app.pipeline import fetch
-from app.pipeline.go_graph import GoMetadata
+from app.pipeline import fetch, vulndb
+from app.pipeline.go_graph import CACHE_MOUNT_PATH, GO_CACHE_VOLUME, GoMetadata
 
 logger = logging.getLogger(__name__)
 
 REACHABILITY_STATUS_PENDING = "pending"
 REACHABILITY_STATUS_RUNNING = "running"
 REACHABILITY_STATUS_SUCCEEDED = "succeeded"
+REACHABILITY_STATUS_UNAVAILABLE = "unavailable"
 REACHABILITY_STATUS_FAILED = "failed"
 
 GOVULNCHECK_IMAGE = "depchain-govulncheck:latest"
 GOVULNCHECK_TIMEOUT_SECONDS = 900
 GOVULNCHECK_MEMORY_LIMIT = "4g"
 GOVULNCHECK_PIDS_LIMIT = 256
-GOVULNCHECK_MODCACHE = "depchain-go-modcache"
+GOVULNCHECK_UID = 65532
+DEFAULT_PATTERN = "./..."
+ALLOWED_PATTERN_CHARS = set("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789./_-")
+MAX_SYMBOLS = 10
+LOG_TAIL_CHARS = 2000
 
-# Level ordering: module < package < symbol
-_LEVEL_RANK = {"module": 0, "package": 1, "symbol": 2}
+LEVEL_RANK = {"module": 0, "package": 1, "symbol": 2}
+
+
+class ReachabilityError(RuntimeError):
+    """govulncheck could not be run or its output could not be read."""
 
 
 def _now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
-def _record_state(
-    db: Session,
-    scan: Any,
-    status: str,
-    *,
-    failure_reason: str | None = None,
-    **details: Any,
-) -> None:
-    """Record reachability-phase progress in ``scans.config_json['govulncheck']``."""
-    config_json = dict(scan.config_json or {})
-    state = dict(config_json.get("govulncheck") or {})
-    state["status"] = status
-    state["updated_at"] = _now()
-    if status == REACHABILITY_STATUS_SUCCEEDED:
-        state.pop("failure_reason", None)
-    if failure_reason is not None:
-        state["failure_reason"] = failure_reason[:8000]
-    state.update(details)
-    config_json["govulncheck"] = state
-    scan.config_json = config_json
-    db.commit()
+def validate_pattern(pattern: str) -> str:
+    """Only plain Go package patterns such as ./... or ./cmd/geth are allowed."""
+    body = pattern[:-4] if pattern.endswith("/...") else pattern
+    if (not (body == "." or body.startswith("./")) or ".." in body or "//" in body
+            or not set(pattern) <= ALLOWED_PATTERN_CHARS or len(pattern) > 200):
+        raise ValueError(f"not an allowed Go package pattern: {pattern!r}")
+    return pattern
 
 
 def reachability_state(scan: Any) -> dict[str, Any]:
@@ -87,467 +83,292 @@ def reachability_state(scan: Any) -> dict[str, Any]:
     return dict((scan.config_json or {}).get("govulncheck") or {})
 
 
-def _parse_govulncheck_output(text: str) -> dict[str, Any]:
-    """Parse govulncheck's newline-delimited pretty-printed JSON stream.
+# ---------------------------------------------------------------------------
+# Pure parsing
+# ---------------------------------------------------------------------------
 
-    Each top-level JSON object is pretty-printed across multiple lines. The
-    stream contains config, SBOM, progress, osv, and finding objects.
+def _objects(text: str) -> list[Any]:
+    """Split govulncheck's stream of concatenated (pretty-printed) JSON objects."""
+    decoder = json.JSONDecoder()
+    out: list[Any] = []
+    i, n = 0, len(text)
+    while i < n:
+        while i < n and text[i].isspace():
+            i += 1
+        if i >= n:
+            break
+        try:
+            obj, end = decoder.raw_decode(text, i)
+        except json.JSONDecodeError as exc:
+            raise ReachabilityError(f"govulncheck output is not valid JSON near offset {i}") from exc
+        out.append(obj)
+        i = end
+    return out
 
-    Returns a dict with keys:
-        config: the config object
-        results: dict keyed by osv id -> {level, symbols, aliases}
-        osv_count: number of distinct OSVs
-        finding_count: number of finding objects
-    """
-    objects: list[dict[str, Any]] = []
-    buf = ""
-    depth = 0
-    in_string = False
-    escape = False
 
-    for line in io.StringIO(text):
-        for ch in line:
-            if in_string:
-                buf += ch
-                if escape:
-                    escape = False
-                elif ch == "\\":
-                    escape = True
-                elif ch == '"':
-                    in_string = False
-            else:
-                if ch == '"':
-                    in_string = True
-                    buf += ch
-                elif ch in "{[":
-                    depth += 1
-                    buf += ch
-                elif ch in "}]":
-                    depth -= 1
-                    buf += ch
-                    if depth == 0:
-                        try:
-                            objects.append(json.loads(buf))
-                        except json.JSONDecodeError:
-                            pass
-                        buf = ""
-                else:
-                    buf += ch
+def finding_level(finding: dict[str, Any]) -> str:
+    """Level of one govulncheck finding, from the first frame of its trace."""
+    trace = finding.get("trace") or []
+    first = trace[0] if trace and isinstance(trace[0], dict) else {}
+    if first.get("function"):
+        return "symbol"
+    if first.get("package"):
+        return "package"
+    return "module"
 
+
+def _symbol(frame: dict[str, Any]) -> str | None:
+    func = frame.get("function")
+    if not func:
+        return None
+    receiver = (frame.get("receiver") or "").lstrip("*")
+    package = frame.get("package") or ""
+    name = f"{receiver}.{func}" if receiver else func
+    return f"{package}.{name}" if package else name
+
+
+def parse_output(text: str) -> dict[str, Any]:
+    """Parse govulncheck ``-format=json`` output into per-advisory results."""
     config: dict[str, Any] = {}
-    osvs: dict[str, dict[str, Any]] = {}
-    findings: list[dict[str, Any]] = []
+    aliases: dict[str, list[str]] = {}
+    results: dict[str, dict[str, Any]] = {}
+    finding_count = 0
 
-    for obj in objects:
+    for obj in _objects(text):
         if not isinstance(obj, dict):
             continue
-        if "scanner_name" in obj.get("config", {}):
-            config = obj.get("config", {})
-        elif "osv" in obj and "finding" not in obj:
-            osv_info = obj.get("osv", {})
-            osv_id = osv_info.get("id")
-            if osv_id:
-                osvs[osv_id] = {
-                    "id": osv_id,
-                    "aliases": list(osv_info.get("aliases") or []),
-                }
-        elif "finding" in obj:
-            findings.append(obj.get("finding", {}))
+        if isinstance(obj.get("config"), dict):
+            config = obj["config"]
+        elif isinstance(obj.get("osv"), dict):
+            osv = obj["osv"]
+            if osv.get("id"):
+                aliases[osv["id"]] = list(osv.get("aliases") or [])
+        elif isinstance(obj.get("finding"), dict):
+            finding = obj["finding"]
+            osv_id = finding.get("osv")
+            if not osv_id:
+                continue
+            finding_count += 1
+            level = finding_level(finding)
+            entry = results.setdefault(osv_id, {"level": "module", "symbols": [],
+                                                "modules": [], "fixed_version": None})
+            if LEVEL_RANK[level] > LEVEL_RANK[entry["level"]]:
+                entry["level"] = level
+            first = (finding.get("trace") or [{}])[0] or {}
+            module = first.get("module")
+            if module and module not in entry["modules"]:
+                entry["modules"].append(module)
+            if finding.get("fixed_version"):
+                entry["fixed_version"] = finding["fixed_version"]
+            if level == "symbol":
+                sym = _symbol(first)
+                if sym and sym not in entry["symbols"] and len(entry["symbols"]) < MAX_SYMBOLS:
+                    entry["symbols"].append(sym)
 
-    # Group findings by osv id.
-    findings_by_osv: dict[str, list[dict[str, Any]]] = defaultdict(list)
-    for finding in findings:
-        osv_id = finding.get("osv")
-        if osv_id:
-            findings_by_osv[osv_id].append(finding)
-
-    # Build results: highest level, up to 10 symbols, aliases.
-    results: dict[str, Any] = {}
-    for osv_id, osv_info in osvs.items():
-        f_list = findings_by_osv.get(osv_id, [])
-        best_level = "module"
-        symbols: list[str] = []
-        for finding in f_list:
-            for frame in finding.get("trace", []):
-                level = frame.get("level", "module")
-                if _LEVEL_RANK.get(level, 0) > _LEVEL_RANK.get(best_level, 0):
-                    best_level = level
-                if level == "symbol":
-                    func = frame.get("function")
-                    if func and func not in symbols:
-                        symbols.append(func)
-                        if len(symbols) >= 10:
-                            break
-        results[osv_id] = {
-            "level": best_level,
-            "symbols": symbols,
-            "aliases": list(osv_info.get("aliases", [])),
-        }
-
+    for osv_id, entry in results.items():
+        entry["aliases"] = aliases.get(osv_id, [])
+    counts = {lvl: sum(1 for r in results.values() if r["level"] == lvl) for lvl in LEVEL_RANK}
     return {
         "config": config,
         "results": results,
-        "osv_count": len(osvs),
-        "finding_count": len(findings),
+        "counts": {
+            "osv_count": len(results),
+            "finding_count": finding_count,
+            "symbol_level_count": counts["symbol"],
+            "package_level_count": counts["package"],
+            "module_level_count": counts["module"],
+        },
     }
 
 
-def _run_govulncheck(
-    scan_id: int,
-    *,
-    docker_client: Any | None = None,
-) -> tuple[dict[str, Any] | None, str | None]:
-    """Run the govulncheck container over a scan's source volume.
+# ---------------------------------------------------------------------------
+# Container run
+# ---------------------------------------------------------------------------
 
-    Returns ``(parsed_result, error_message)``. On success, ``error_message``
-    is None and ``parsed_result`` contains the parsed output. On failure,
-    ``parsed_result`` is None and ``error_message`` describes what went wrong.
-    """
-    if docker_client is None:
-        docker_client = fetch._docker_client()
+def container_kwargs(scan_id: int, pattern: str) -> dict[str, Any]:
+    """Docker settings for the analysis container (exposed for tests)."""
+    return dict(
+        entrypoint=["govulncheck"],
+        command=["-db", f"file://{vulndb.VULNDB_MOUNT_PATH}", "-format=json",
+                 "-mode=source", "-scan=symbol", pattern],
+        volumes={
+            fetch.output_volume_name(scan_id): {"bind": "/src", "mode": "ro"},
+            GO_CACHE_VOLUME: {"bind": CACHE_MOUNT_PATH, "mode": "ro"},
+            vulndb.VULNDB_VOLUME: {"bind": vulndb.VULNDB_MOUNT_PATH, "mode": "ro"},
+        },
+        detach=True,
+        user=f"{GOVULNCHECK_UID}:{GOVULNCHECK_UID}",
+        environment={
+            "HOME": "/tmp",
+            "GOMODCACHE": CACHE_MOUNT_PATH,
+            "GOCACHE": "/tmp/.cache/go-build",
+            "GOFLAGS": "-mod=readonly",
+            "GOPROXY": "off",
+            "GOSUMDB": "off",
+            "GOTOOLCHAIN": "local",
+            "CGO_ENABLED": "0",
+        },
+        cap_drop=["ALL"],
+        security_opt=["no-new-privileges"],
+        read_only=True,
+        tmpfs={"/tmp": f"rw,size=512m,uid={GOVULNCHECK_UID},gid={GOVULNCHECK_UID}"},
+        mem_limit=GOVULNCHECK_MEMORY_LIMIT,
+        pids_limit=GOVULNCHECK_PIDS_LIMIT,
+        network_mode="none",
+        working_dir="/src/repo",
+        labels={"depchain.step": "govulncheck"},
+    )
 
-    volume = fetch.output_volume_name(scan_id)
-    name = f"depchain-govulncheck-{scan_id}"
 
-    # Ensure the image exists locally.
+def _ensure_image(docker_client: Any) -> None:
     try:
         docker_client.images.get(GOVULNCHECK_IMAGE)
-    except Exception:
-        logger.info("govulncheck image not present locally, building")
-        try:
-            docker_client.images.build(
-                path="/home/mehwish/projects/depchain/scanner_sandbox/govulncheck",
-                tag=GOVULNCHECK_IMAGE,
-                rm=True,
-            )
-        except Exception as exc:  # noqa: BLE001
-            return None, f"could not build govulncheck image: {exc}"
-
-    # Ensure the modcache volume exists and is owned by the non-root uid.
-    try:
-        docker_client.volumes.get(GOVULNCHECK_MODCACHE)
-    except Exception:
-        try:
-            docker_client.volumes.create(GOVULNCHECK_MODCACHE)
-        except Exception:
-            pass  # may already exist
-
-    # Fix ownership of the modcache so the non-root container can write to it.
-    init_name = f"depchain-govulncheck-cache-init-{scan_id}"
-    try:
-        stale = docker_client.containers.get(init_name)
-        stale.remove(force=True)
-    except Exception:
-        pass
-    try:
-        docker_client.containers.run(
-            GOVULNCHECK_IMAGE,
-            entrypoint=["sh"],
-            command=["-c", "chown 65532:65532 /modcache"],
-            volumes={GOVULNCHECK_MODCACHE: {"bind": "/modcache", "mode": "rw"}},
-            detach=True,
-            user="0:0",
-            cap_drop=["ALL"],
-            cap_add=["CHOWN"],
-            security_opt=["no-new-privileges"],
-            read_only=True,
-            mem_limit="64m",
-            pids_limit=32,
-            network_mode="none",
-            labels={"depchain.step": "govulncheck-cache-init"},
-        )
     except Exception as exc:  # noqa: BLE001
-        return None, f"could not initialise modcache: {exc}"
+        raise ReachabilityError(
+            f"sandbox image {GOVULNCHECK_IMAGE} is missing. Build it once with: "
+            f"docker build -t {GOVULNCHECK_IMAGE} scanner_sandbox/govulncheck"
+        ) from exc
 
-    # Remove any stale container from a previous interrupted run.
+
+def run_govulncheck(scan_id: int, pattern: str, docker_client: Any) -> str:
+    """Run the analysis container; return its JSON stdout."""
+    name = f"depchain-govulncheck-{scan_id}"
     try:
-        stale = docker_client.containers.get(name)
-        stale.remove(force=True)
-    except Exception:
+        docker_client.containers.get(name).remove(force=True)
+    except Exception:  # noqa: BLE001 - no stale container
         pass
-
-    container = None
-    exit_code: int | None = None
-    timed_out = False
+    container = docker_client.containers.run(GOVULNCHECK_IMAGE, name=name,
+                                             **container_kwargs(scan_id, pattern))
     try:
-        container = docker_client.containers.run(
-            GOVULNCHECK_IMAGE,
-            entrypoint=["govulncheck"],
-            command=[
-                "-format=json",
-                "-mode=source",
-                "-scan=symbol",
-                "./...",
-            ],
-            volumes={
-                volume: {"bind": "/src", "mode": "ro"},
-                GOVULNCHECK_MODCACHE: {"bind": "/modcache", "mode": "rw"},
-            },
-            detach=True,
-            user="65532:65532",
-            environment={
-                "HOME": "/tmp",
-                "GOMODCACHE": "/modcache",
-                "GOCACHE": "/tmp/.cache/go-build",
-                "GOFLAGS": "-mod=readonly",
-                "GOTOOLCHAIN": "local",
-                "CGO_ENABLED": "0",
-            },
-            cap_drop=["ALL"],
-            security_opt=["no-new-privileges"],
-            read_only=True,
-            tmpfs={"/tmp": "rw,size=512m,uid=65532,gid=65532"},
-            mem_limit=GOVULNCHECK_MEMORY_LIMIT,
-            pids_limit=GOVULNCHECK_PIDS_LIMIT,
-            working_dir="/src/repo",
-            labels={"depchain.step": "govulncheck"},
-        )
         try:
             result = container.wait(timeout=GOVULNCHECK_TIMEOUT_SECONDS)
-            if isinstance(result, dict):
-                exit_code = result.get("StatusCode")
-            else:
-                exit_code = getattr(result, "StatusCode", None)
         except Exception as exc:  # noqa: BLE001
-            timed_out = True
-            detail = f"{type(exc).__name__}: {exc}"
-    except Exception as exc:  # noqa: BLE001
-        return None, f"could not run govulncheck container: {exc}"
-
-    if timed_out:
-        try:
-            container.kill()
-        except Exception:  # noqa: BLE001
-            pass
-        try:
-            container.remove(force=True)
-        except Exception:  # noqa: BLE001
-            pass
-        return None, (
-            f"govulncheck exceeded the {GOVULNCHECK_TIMEOUT_SECONDS}s timeout"
-        )
-
-    if exit_code != 0:
-        try:
-            logs = container.logs(stdout=False, stderr=True).decode(
-                "utf-8", errors="replace"
+            try:
+                container.kill()
+            except Exception:  # noqa: BLE001
+                pass
+            raise ReachabilityError(
+                f"govulncheck exceeded the {GOVULNCHECK_TIMEOUT_SECONDS}s timeout"
+            ) from exc
+        code = result.get("StatusCode") if isinstance(result, dict) else getattr(result, "StatusCode", None)
+        stdout = container.logs(stdout=True, stderr=False).decode("utf-8", errors="replace")
+        if code not in (0, 3):  # 3 = vulnerabilities found (text mode); JSON mode exits 0
+            stderr = container.logs(stdout=False, stderr=True).decode("utf-8", errors="replace")
+            hint = ""
+            if "GOPROXY=off" in stderr or "module lookup disabled" in stderr:
+                hint = " (modules missing from the cache: run POST /scans/{id}/structure first)"
+            raise ReachabilityError(
+                f"govulncheck exited with code {code}{hint}: {stderr[-LOG_TAIL_CHARS:]}"
             )
-        except Exception:  # noqa: BLE001
-            logs = ""
+        return stdout
+    finally:
         try:
             container.remove(force=True)
         except Exception:  # noqa: BLE001
             pass
-        return None, f"govulncheck exited with code {exit_code}: {logs[:500]}"
 
-    try:
-        stdout_logs = container.logs(stdout=True, stderr=False).decode(
-            "utf-8", errors="replace"
-        )
-    except Exception as exc:  # noqa: BLE001
-        return None, f"could not read govulncheck stdout: {exc}"
-    try:
-        container.remove(force=True)
-    except Exception:  # noqa: BLE001
-        pass
 
-    try:
-        return _parse_govulncheck_output(stdout_logs), None
-    except Exception as exc:  # noqa: BLE001
-        return None, f"could not parse govulncheck output: {exc}"
+# ---------------------------------------------------------------------------
+# Phase
+# ---------------------------------------------------------------------------
+
+def _save(db: Session, scan: Scan, state: dict[str, Any]) -> None:
+    config_json = dict(scan.config_json or {})
+    config_json["govulncheck"] = state
+    scan.config_json = config_json
+    db.commit()
 
 
 def assign_reachability(
     scan_id: int,
     *,
+    pattern: str = DEFAULT_PATTERN,
     docker_client: Any | None = None,
-    metadata: GoMetadata | None = None,
+    vulndb_transport: Any | None = None,
+    metadata: GoMetadata | None = None,  # kept for call compatibility; unused
 ) -> dict[str, Any] | None:
-    """Run govulncheck reachability analysis for one scan.
-
-    The govulncheck container is launched FIRST (Docker call); only afterwards
-    is a fresh DB session opened, so no DB session is held across the Docker
-    call. ``metadata`` exists for API-compatibility with other pipeline steps
-    but is unused by govulncheck (it reads its own go.mod).
-
-    If Docker or govulncheck is unavailable, the step still succeeds with an
-    empty result set and a warning -- it never fails because of the sandbox.
-
-    Idempotent: replaces this scan's govulncheck state entirely.
-    Records phase state in ``config_json['govulncheck']``; never leaves
-    ``running``.
-    """
-    # --- Step 1: run govulncheck FIRST (Docker call, no DB session held) ---
-    parsed: dict[str, Any] | None = None
-    gv_error: str | None = None
-    try:
-        parsed, gv_error = _run_govulncheck(scan_id, docker_client=docker_client)
-    except Exception as exc:  # noqa: BLE001
-        gv_error = f"govulncheck run failed: {exc}"
-        logger.warning("Scan %s: govulncheck run failed (%s)", scan_id, gv_error)
-
-    # --- Step 2: open a fresh DB session (govulncheck already ran) ---
+    pattern = validate_pattern(pattern)
     db = SessionLocal()
     try:
         scan = db.get(Scan, scan_id)
         if scan is None:
-            _record_state(
-                db,
-                scan,  # type: ignore[arg-type]
-                REACHABILITY_STATUS_FAILED,
-                failure_reason=f"scan {scan_id} not found",
-            )
             return None
-
+        previous = reachability_state(scan)
+        runs = dict(previous.get("runs") or {})
         if scan.status != fetch.STATUS_SUCCEEDED:
-            _record_state(
-                db,
-                scan,
-                REACHABILITY_STATUS_FAILED,
-                failure_reason=(
-                    f"scan {scan_id} is '{scan.status}'; reachability "
-                    f"requires a successful fetch ('{fetch.STATUS_SUCCEEDED}')"
-                ),
-            )
-            return None
+            state = {**previous, "status": REACHABILITY_STATUS_FAILED, "updated_at": _now(),
+                     "failure_reason": f"scan {scan_id} is '{scan.status}'; a succeeded fetch is required"}
+            _save(db, scan, state)
+            return state
+        _save(db, scan, {**previous, "status": REACHABILITY_STATUS_RUNNING,
+                         "pattern": pattern, "updated_at": _now()})
+    finally:
+        db.close()
 
-        _record_state(db, scan, REACHABILITY_STATUS_RUNNING)
+    # Docker work happens with no database session open.
+    warnings: list[str] = []
+    db_info: dict[str, Any] | None = None
+    parsed: dict[str, Any] | None = None
+    error: str | None = None
+    started = _now()
+    try:
+        client = docker_client if docker_client is not None else fetch._docker_client()
+        _ensure_image(client)
+        try:
+            db_info = vulndb.sync(client, GOVULNCHECK_IMAGE, transport=vulndb_transport).as_dict()
+        except Exception as exc:  # noqa: BLE001
+            warnings.append(f"vulnerability database not refreshed ({exc}); "
+                            "using the copy from an earlier run if there is one")
+        parsed = parse_output(run_govulncheck(scan_id, pattern, client))
+    except Exception as exc:  # noqa: BLE001
+        error = str(exc)
+        logger.warning("Scan %s: govulncheck unavailable (%s)", scan_id, error)
 
-        # Load all Go findings for this scan.
-        rows = (
-            db.query(
-                Finding.id,
-                Finding.dependency_version_id,
-                Dependency.package_name,
-                DependencyVersion.version,
-                Dependency.ecosystem,
-                Vulnerability.osv_id,
-                Vulnerability.cve_id,
-                Vulnerability.source_json,
-            )
-            .join(
-                DependencyVersion,
-                DependencyVersion.id == Finding.dependency_version_id,
-            )
-            .join(Dependency, Dependency.id == DependencyVersion.dependency_id)
-            .join(Vulnerability, Vulnerability.id == Finding.vulnerability_id)
-            .filter(Finding.scan_id == scan_id)
-            .order_by(Finding.id)
-            .all()
-        )
-
-        findings: list[dict[str, Any]] = []
-        for (
-            _fid,
-            dv_id,
-            package_name,
-            version,
-            ecosystem,
-            osv_id,
-            cve_id,
-            source_json,
-        ) in rows:
-            findings.append(
-                {
-                    "finding_id": _fid,
-                    "dependency_version_id": dv_id,
-                    "package_name": package_name,
-                    "version": version,
-                    "ecosystem": ecosystem,
-                    "osv_id": osv_id,
-                    "cve_id": cve_id,
-                    "source_json": source_json,
-                }
-            )
-
-        results: dict[str, Any] = {}
-        osv_count = 0
-        finding_count = len(findings)
-        symbol_level_count = 0
-        package_level_count = 0
-        module_level_count = 0
-        warnings: list[str] = []
-
-        if gv_error:
-            warnings.append(f"govulncheck unavailable: {gv_error}")
-        else:
-            results = parsed.get("results", {}) if parsed else {}
-            osv_count = parsed.get("osv_count", 0) if parsed else 0
-            finding_count = (
-                parsed.get("finding_count", finding_count)
-                if parsed
-                else finding_count
-            )
-
-            level_counts: dict[str, int] = {"module": 0, "package": 0, "symbol": 0}
-            for _osv_id, result in results.items():
-                level = result.get("level", "module")
-                level_counts[level] = level_counts.get(level, 0) + 1
-            symbol_level_count = level_counts.get("symbol", 0)
-            package_level_count = level_counts.get("package", 0)
-            module_level_count = level_counts.get("module", 0)
-
-        # Idempotent: replace this scan's govulncheck state entirely.
-        config_json = dict(scan.config_json or {})
-        config_json["govulncheck"] = {
+    db = SessionLocal()
+    try:
+        scan = db.get(Scan, scan_id)
+        previous = reachability_state(scan)
+        runs = dict(previous.get("runs") or {})
+        if error is not None:
+            state = {**previous, "status": REACHABILITY_STATUS_UNAVAILABLE,
+                     "pattern": pattern, "updated_at": _now(),
+                     "failure_reason": error[:8000], "warnings": warnings}
+            _save(db, scan, state)
+            return state
+        cfg = parsed["config"]
+        run = {
+            "pattern": pattern,
+            "started_at": started,
+            "completed_at": _now(),
+            "tool_version": cfg.get("scanner_version"),
+            "go_version": cfg.get("go_version"),
+            "scan_level": cfg.get("scan_level"),
+            "db_last_modified": cfg.get("db_last_modified"),
+            "vulndb": db_info,
+            "counts": parsed["counts"],
+            "results": parsed["results"],
+            "warnings": warnings,
+        }
+        runs[pattern] = run
+        state = {
             "status": REACHABILITY_STATUS_SUCCEEDED,
             "updated_at": _now(),
-            "tool_version": (parsed or {}).get("config", {}).get(
-                "scanner_version"
-            ),
-            "db_last_modified": (parsed or {}).get("config", {}).get(
-                "db_last_modified"
-            ),
-            "started_at": _now(),
-            "completed_at": _now(),
-            "counts": {
-                "osv_count": osv_count,
-                "finding_count": finding_count,
-                "symbol_level_count": symbol_level_count,
-                "package_level_count": package_level_count,
-                "module_level_count": module_level_count,
-            },
-            "warnings": warnings,
-            "results": results,
+            "pattern": pattern,
+            "runs": runs,
+            # The whole-repository run is the one other tools read.
+            **({k: runs[DEFAULT_PATTERN][k] for k in ("results", "counts", "tool_version",
+                                                       "db_last_modified", "warnings")}
+               if DEFAULT_PATTERN in runs else {}),
         }
-        scan.config_json = config_json
-        db.commit()
-
-        logger.info(
-            "Scan %s: govulncheck reachability %d OSVs, %d findings "
-            "(symbol=%d, package=%d, module=%d)",
-            scan_id,
-            osv_count,
-            finding_count,
-            symbol_level_count,
-            package_level_count,
-            module_level_count,
-        )
-
-        return {
-            "scan_id": scan_id,
-            "status": REACHABILITY_STATUS_SUCCEEDED,
-            "osv_count": osv_count,
-            "finding_count": finding_count,
-            "counts": {
-                "osv_count": osv_count,
-                "finding_count": finding_count,
-                "symbol_level_count": symbol_level_count,
-                "package_level_count": package_level_count,
-                "module_level_count": module_level_count,
-            },
-            "results": results,
-            "warnings": warnings,
-        }
+        _save(db, scan, state)
+        return state
     except Exception:  # noqa: BLE001 - never leave the phase 'running'
         db.rollback()
         logger.exception("Reachability failed for scan %s", scan_id)
-        _record_state(
-            db,
-            scan,
-            REACHABILITY_STATUS_FAILED,
-            failure_reason="reachability evaluation failed",
-        )
+        scan = db.get(Scan, scan_id)
+        if scan is not None:
+            _save(db, scan, {**reachability_state(scan), "status": REACHABILITY_STATUS_FAILED,
+                             "updated_at": _now(), "failure_reason": "reachability evaluation failed"})
         return None
     finally:
         db.close()

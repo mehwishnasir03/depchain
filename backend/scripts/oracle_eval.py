@@ -117,7 +117,8 @@ def _auc_mann_whitney(pos_scores: list[float], neg_scores: list[float]) -> float
         for k in range(i, j + 1):
             ranks[sorted_idx[k]] = avg
         i = j + 1
-    rank_sum_pos = sum(ranks[k] for k in range(len(all_scores)) if all_scores[sorted_idx[k]][1] == 1)
+    # ranks[] is 0-based and indexed like all_scores; convert to 1-based ranks.
+    rank_sum_pos = sum(ranks[k] + 1.0 for k in range(len(all_scores)) if all_scores[k][1] == 1)
     u = rank_sum_pos - n_pos * (n_pos + 1) / 2.0
     return u / (n_pos * n_neg)
 

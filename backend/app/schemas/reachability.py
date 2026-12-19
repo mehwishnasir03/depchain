@@ -18,13 +18,17 @@ class ReachabilityResult(BaseModel):
     osv_id: str
     aliases: list[str]
     level: str  # "module", "package", or "symbol"
-    symbols: list[str]  # up to 10 called function names (symbol-level only)
+    symbols: list[str]  # up to 10 called functions, as package.Receiver.Function (symbol level only)
+    modules: list[str] = []
+    fixed_version: str | None = None
 
 
 class ReachabilityList(BaseModel):
     """Response to GET /scans/{scan_id}/reachability."""
 
     scan_id: int
+    status: str | None = None  # succeeded, unavailable, failed, running, or None if never run
+    pattern: str
     total: int
     osv_count: int
     finding_count: int

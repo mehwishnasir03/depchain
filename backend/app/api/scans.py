@@ -806,7 +806,7 @@ def list_risk(
     )
 
 
-def _run_reachability_in_background(scan_id: int) -> None:
+def _run_reachability_in_background(scan_id: int, pattern: str = reachability.DEFAULT_PATTERN) -> None:
     """Run govulncheck reachability on a fresh session, outside the request's
     session.
 
@@ -814,7 +814,7 @@ def _run_reachability_in_background(scan_id: int) -> None:
     container first, so no session is held across the Docker call.
     """
     try:
-        reachability.assign_reachability(scan_id=scan_id)
+        reachability.assign_reachability(scan_id=scan_id, pattern=pattern)
     except Exception:  # noqa: BLE001 - never let a background task escape
         logger.exception("Unhandled error running reachability for scan %s", scan_id)
 
@@ -824,7 +824,15 @@ def start_reachability(
     scan_id: int,
     background: BackgroundTasks,
     db: Session = Depends(get_db),
+    pattern: str = Query(
+        default=reachability.DEFAULT_PATTERN,
+        description="Go package pattern to check, e.g. ./... (whole repository) or ./cmd/geth (main program)",
+    ),
 ) -> ReachabilityScanAccepted:
+    try:
+        pattern = reachability.validate_pattern(pattern)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     scan = db.get(Scan, scan_id)
     if scan is None:
         raise HTTPException(
@@ -839,7 +847,7 @@ def start_reachability(
             ),
         )
 
-    background.add_task(_run_reachability_in_background, scan_id)
+    background.add_task(_run_reachability_in_background, scan_id, pattern)
     logger.info("Queued reachability analysis for scan %s", scan_id)
     return ReachabilityScanAccepted(
         scan_id=scan_id,
@@ -855,6 +863,10 @@ def list_reachability(
         default=None,
         description="Only results at this reachability level (module, package, symbol)",
     ),
+    pattern: str = Query(
+        default=reachability.DEFAULT_PATTERN,
+        description="Which run to show: the Go package pattern it was run with",
+    ),
     limit: int = Query(default=200, ge=1, le=5000),
     offset: int = Query(default=0, ge=0),
 ) -> ReachabilityList:
@@ -865,7 +877,9 @@ def list_reachability(
         )
 
     state = reachability.reachability_state(scan)
-    results = state.get("results", {}) or {}
+    run = (state.get("runs") or {}).get(pattern) or {}
+    results = run.get("results", {}) or {}
+    counts = run.get("counts", {}) or {}
 
     entries: list[dict[str, Any]] = []
     for osv_id, result in results.items():
@@ -877,6 +891,8 @@ def list_reachability(
                 "aliases": result.get("aliases", []),
                 "level": result.get("level"),
                 "symbols": result.get("symbols", []),
+                "modules": result.get("modules", []),
+                "fixed_version": result.get("fixed_version"),
             }
         )
 
@@ -887,15 +903,17 @@ def list_reachability(
     return ReachabilityList(
         scan_id=scan_id,
         total=total,
-        osv_count=state.get("counts", {}).get("osv_count", 0),
-        finding_count=state.get("counts", {}).get("finding_count", 0),
-        symbol_level_count=state.get("counts", {}).get("symbol_level_count", 0),
-        package_level_count=state.get("counts", {}).get("package_level_count", 0),
-        module_level_count=state.get("counts", {}).get("module_level_count", 0),
-        entries=entries,
+        status=state.get("status"),
+        pattern=pattern,
+        osv_count=counts.get("osv_count", 0),
+        finding_count=counts.get("finding_count", 0),
+        symbol_level_count=counts.get("symbol_level_count", 0),
+        package_level_count=counts.get("package_level_count", 0),
+        module_level_count=counts.get("module_level_count", 0),
         results=entries,
         filters_applied={
             "level": level,
+            "pattern": pattern,
         },
         state=state or None,
     )

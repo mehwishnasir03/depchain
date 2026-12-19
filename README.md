@@ -15,7 +15,7 @@ Team: Mehwish Naz (lead), Bushra Laraib, Altaf Younis. Department of Cyber Secur
 | Geth pipeline (fetch, SBOM, import graph, OSV match, EPSS/KEV) | Working end to end |
 | Role zones and exposure | Done for Geth (three version layouts) |
 | Risk score v1 (`depchain-risk-v1`, tag `formula-v1-frozen`) | Built, with a package-level variant |
-| Reachability cross-check with govulncheck | Experimental, on branch [`reachability-experimental`](https://github.com/mehwishnasir03/depchain/tree/reachability-experimental) |
+| Reachability cross-check with govulncheck | Built: offline database, no-network sandbox (`POST /scans/{id}/reachability?pattern=./...`) |
 | Besu and Solana Agave | Release discovery only |
 | Upgrade advisor: compare two releases (`GET /scans/{a}/compare/{b}`) | Built |
 | Historical CVE backtest, AUC / precision@k evaluation | Planned |
@@ -30,7 +30,7 @@ Team: Mehwish Naz (lead), Bushra Laraib, Altaf Younis. Department of Cyber Secur
 | Dependencies found | 100 (62 direct, 38 indirect) |
 | Findings / distinct advisories | 135 findings, merged into 78 distinct advisories |
 | Advisories in code compiled into the release | 27 confirmed; 33 in packages not compiled in; 18 without package data, kept as unknown |
-| govulncheck (Go's official reachability tool) | 4 reachable advisories for `./cmd/geth` vs 22 for the whole repository |
+| govulncheck (Go's official reachability tool) | 4 reachable advisories for `./cmd/geth` vs 22 for the whole repository (from an earlier govulncheck run; being re-checked through the pipeline) |
 | Example false alarm | 22 advisories in `golang.org/x/crypto/ssh` (CVSS up to 10.0), reached only by the side tool `cmd/puppeth`; none reachable from the main Geth binary |
 | Geth's own packages mapped to role zones | 152 of 179 (84.9%) |
 | Automated tests | 335 passing |
@@ -52,16 +52,19 @@ Open the API docs at <http://localhost:8000/docs>.
 ## Run the tests
 
 ```bash
-docker compose exec backend python -m pytest -q \
-  --ignore=tests/test_reachability.py --ignore=tests/test_oracle_eval.py
+docker compose exec backend python -m pytest -q
 ```
 
-Expected: `373 passed, 3 skipped`.
+Expected: `409 passed, 3 skipped`.
 
-The two `--ignore` flags only matter on the `reachability-experimental` branch,
-where the unfinished reachability and oracle test files live. Running them
-together with the rest makes `tests/test_releases_api.py` error, although it
-passes on its own. This is a known issue we are fixing.
+## Sandbox images (build once)
+
+```bash
+docker build -t depchain-fetch:latest scanner_sandbox/fetch
+docker build -t depchain-sbom:latest scanner_sandbox/sbom
+docker build -t depchain-gomod:latest scanner_sandbox/gomod
+docker build -t depchain-govulncheck:latest scanner_sandbox/govulncheck
+```
 
 ## Demo
 
