@@ -19,7 +19,7 @@ from app.db.models import (
 )
 from app.db.session import SessionLocal, get_db
 from app.pipeline import fetch, sbom as sbom_pipeline, structure
-from app.pipeline import risk_engine, vuln_match
+from app.pipeline import reachability, risk_engine, vuln_match
 from app.pipeline.osv_client import OSV_API_BASE
 from app.schemas.sbom import (
     DependencyEntry,
@@ -42,6 +42,10 @@ from app.schemas.vuln import (
 from app.schemas.risk import (
     RiskList,
     RiskScanAccepted,
+)
+from app.schemas.reachability import (
+    ReachabilityList,
+    ReachabilityScanAccepted,
 )
 
 logger = logging.getLogger(__name__)
@@ -797,6 +801,101 @@ def list_risk(
             "min_score": min_score,
             "kev_only": kev_only,
             "dedupe": dedupe,
+        },
+        state=state or None,
+    )
+
+
+def _run_reachability_in_background(scan_id: int) -> None:
+    """Run govulncheck reachability on a fresh session, outside the request's
+    session.
+
+    assign_reachability opens its own DB session and runs the govulncheck
+    container first, so no session is held across the Docker call.
+    """
+    try:
+        reachability.assign_reachability(scan_id=scan_id)
+    except Exception:  # noqa: BLE001 - never let a background task escape
+        logger.exception("Unhandled error running reachability for scan %s", scan_id)
+
+
+@router.post("/scans/{scan_id}/reachability", response_model=ReachabilityScanAccepted)
+def start_reachability(
+    scan_id: int,
+    background: BackgroundTasks,
+    db: Session = Depends(get_db),
+) -> ReachabilityScanAccepted:
+    scan = db.get(Scan, scan_id)
+    if scan is None:
+        raise HTTPException(
+            status_code=404, detail=f"Scan with id {scan_id} not found"
+        )
+    if scan.status != fetch.STATUS_SUCCEEDED:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                f"scan {scan_id} is '{scan.status}'; reachability analysis "
+                f"requires a successful fetch ('{fetch.STATUS_SUCCEEDED}')"
+            ),
+        )
+
+    background.add_task(_run_reachability_in_background, scan_id)
+    logger.info("Queued reachability analysis for scan %s", scan_id)
+    return ReachabilityScanAccepted(
+        scan_id=scan_id,
+        status=reachability.REACHABILITY_STATUS_PENDING,
+    )
+
+
+@router.get("/scans/{scan_id}/reachability", response_model=ReachabilityList)
+def list_reachability(
+    scan_id: int,
+    db: Session = Depends(get_db),
+    level: str | None = Query(
+        default=None,
+        description="Only results at this reachability level (module, package, symbol)",
+    ),
+    limit: int = Query(default=200, ge=1, le=5000),
+    offset: int = Query(default=0, ge=0),
+) -> ReachabilityList:
+    scan = db.get(Scan, scan_id)
+    if scan is None:
+        raise HTTPException(
+            status_code=404, detail=f"Scan with id {scan_id} not found"
+        )
+
+    state = reachability.reachability_state(scan)
+    results = state.get("results", {}) or {}
+
+    entries: list[dict[str, Any]] = []
+    for osv_id, result in results.items():
+        if level is not None and result.get("level") != level:
+            continue
+        entries.append(
+            {
+                "osv_id": osv_id,
+                "aliases": result.get("aliases", []),
+                "level": result.get("level"),
+                "symbols": result.get("symbols", []),
+            }
+        )
+
+    entries.sort(key=lambda e: e["osv_id"])
+    total = len(entries)
+    entries = entries[offset : offset + limit]
+
+    return ReachabilityList(
+        scan_id=scan_id,
+        total=total,
+        osv_count=state.get("counts", {}).get("osv_count", 0),
+        finding_count=state.get("counts", {}).get("finding_count", 0),
+        symbol_level_count=state.get("counts", {}).get("symbol_level_count", 0),
+        package_level_count=state.get("counts", {}).get("package_level_count", 0),
+        module_level_count=state.get("counts", {}).get("module_level_count", 0),
+        entries=entries,
+        results=entries,
+        filters_applied={
+            "level": level,
         },
         state=state or None,
     )
