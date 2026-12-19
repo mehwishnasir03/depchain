@@ -872,6 +872,10 @@ def list_reachability(
         default=reachability.DEFAULT_PATTERN,
         description="Which run to show: the Go package pattern it was run with",
     ),
+    source: str | None = Query(
+        default=None,
+        description="Only 'library' (third-party modules) or 'stdlib' (Go standard library) results",
+    ),
     limit: int = Query(default=200, ge=1, le=5000),
     offset: int = Query(default=0, ge=0),
 ) -> ReachabilityList:
@@ -890,6 +894,9 @@ def list_reachability(
     for osv_id, result in results.items():
         if level is not None and result.get("level") != level:
             continue
+        result_source = reachability.source_of(result)
+        if source is not None and result_source != source:
+            continue
         entries.append(
             {
                 "osv_id": osv_id,
@@ -898,6 +905,7 @@ def list_reachability(
                 "symbols": result.get("symbols", []),
                 "modules": result.get("modules", []),
                 "fixed_version": result.get("fixed_version"),
+                "source": result_source,
             }
         )
 
@@ -908,16 +916,18 @@ def list_reachability(
     return ReachabilityList(
         scan_id=scan_id,
         total=total,
-        status=state.get("status"),
+        status=reachability.run_status(state, pattern),
         pattern=pattern,
         osv_count=counts.get("osv_count", 0),
         finding_count=counts.get("finding_count", 0),
         symbol_level_count=counts.get("symbol_level_count", 0),
         package_level_count=counts.get("package_level_count", 0),
         module_level_count=counts.get("module_level_count", 0),
+        by_source=reachability.counts_by_source(results) if results else {},
         results=entries,
         filters_applied={
             "level": level,
+            "source": source,
             "pattern": pattern,
         },
         state=state or None,

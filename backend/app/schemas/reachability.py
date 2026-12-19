@@ -21,6 +21,7 @@ class ReachabilityResult(BaseModel):
     symbols: list[str]  # up to 10 called functions, as package.Receiver.Function (symbol level only)
     modules: list[str] = []
     fixed_version: str | None = None
+    source: str = "library"  # "library" (third-party module) or "stdlib" (Go standard library)
 
 
 class ReachabilityList(BaseModel):
@@ -35,6 +36,8 @@ class ReachabilityList(BaseModel):
     symbol_level_count: int
     package_level_count: int
     module_level_count: int
+    # Counts per level split by source: {"library": {...}, "stdlib": {...}}.
+    by_source: dict[str, dict[str, int]] = {}
     results: list[ReachabilityResult]
     filters_applied: dict[str, Any] = {}
     # The recorded phase state (status, counts, provenance).

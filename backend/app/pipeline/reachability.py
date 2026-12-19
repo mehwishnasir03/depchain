@@ -129,6 +129,36 @@ def _symbol(frame: dict[str, Any]) -> str | None:
     return f"{package}.{name}" if package else name
 
 
+STDLIB_MODULES = ("stdlib", "toolchain")
+
+
+def source_of(result: dict[str, Any]) -> str:
+    """'stdlib' for Go standard-library advisories, else 'library'.
+
+    Standard-library results depend on the Go version that builds the code
+    (in DepChain: the sandbox image's Go), not on the client's dependencies,
+    so they are reported apart from third-party library results.
+    """
+    return "stdlib" if any(m in STDLIB_MODULES for m in result.get("modules") or []) else "library"
+
+
+def counts_by_source(results: dict[str, dict[str, Any]]) -> dict[str, dict[str, int]]:
+    """Advisory counts per level, split into 'library' and 'stdlib'."""
+    out = {src: {lvl: 0 for lvl in LEVEL_RANK} for src in ("library", "stdlib")}
+    for r in results.values():
+        out[source_of(r)][r.get("level", "module")] += 1
+    return out
+
+
+def run_status(state: dict[str, Any], pattern: str) -> str | None:
+    """Status of one pattern's run (the top-level status belongs to the latest run)."""
+    if state.get("pattern") == pattern:
+        return state.get("status")
+    if pattern in (state.get("runs") or {}):
+        return REACHABILITY_STATUS_SUCCEEDED
+    return None
+
+
 def parse_output(text: str) -> dict[str, Any]:
     """Parse govulncheck ``-format=json`` output into per-advisory results."""
     config: dict[str, Any] = {}

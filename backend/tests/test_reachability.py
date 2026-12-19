@@ -333,3 +333,43 @@ def test_api_refuses_a_second_run_while_one_is_running(client, fetched_scan):
                                         "updated_at": datetime.now(timezone.utc).isoformat()}}
     db.commit(); db.close()
     assert client.post(f"/scans/{sid}/reachability?pattern=./cmd/geth").status_code == 409
+
+
+# --- library vs standard library ---------------------------------------------
+
+_MIXED = {
+    "GO-A": {"level": "symbol", "modules": ["github.com/golang-jwt/jwt/v4"], "symbols": ["x.F"]},
+    "GO-B": {"level": "symbol", "modules": ["stdlib"], "symbols": ["net/url.Parse"]},
+    "GO-C": {"level": "symbol", "modules": ["stdlib", "golang.org/x/net"], "symbols": []},
+    "GO-D": {"level": "module", "modules": ["golang.org/x/crypto"], "symbols": []},
+}
+
+
+def test_standard_library_results_are_counted_apart():
+    assert reachability.source_of(_MIXED["GO-C"]) == "stdlib"
+    by = reachability.counts_by_source(_MIXED)
+    assert by["library"] == {"module": 1, "package": 0, "symbol": 1}
+    assert by["stdlib"] == {"module": 0, "package": 0, "symbol": 2}
+
+
+def test_run_status_is_per_pattern():
+    state = {"status": "running", "pattern": "./...", "runs": {"./cmd/geth": {}}}
+    assert reachability.run_status(state, "./...") == "running"
+    assert reachability.run_status(state, "./cmd/geth") == "succeeded"
+    assert reachability.run_status(state, "./x/...") is None
+
+
+def test_api_splits_sources_and_shows_each_patterns_own_status(client, fetched_scan):
+    sid = fetched_scan()
+    db = SessionLocal()
+    scan = db.get(Scan, sid)
+    scan.config_json = {"govulncheck": {
+        "status": "running", "pattern": "./...", "updated_at": "2026-12-19T00:00:00+00:00",
+        "runs": {"./cmd/geth": {"results": _MIXED, "counts": {"osv_count": 4}}}}}
+    db.commit(); db.close()
+    body = client.get(f"/scans/{sid}/reachability?pattern=./cmd/geth").json()
+    assert body["status"] == "succeeded"
+    assert body["by_source"]["library"]["symbol"] == 1
+    libs = client.get(f"/scans/{sid}/reachability?pattern=./cmd/geth&source=library&level=symbol").json()
+    assert [r["osv_id"] for r in libs["results"]] == ["GO-A"]
+    assert libs["results"][0]["source"] == "library"
