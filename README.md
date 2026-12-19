@@ -17,6 +17,7 @@ Team: Mehwish Naz (lead), Bushra Laraib, Altaf Younis. Department of Cyber Secur
 | Risk score v1 (`depchain-risk-v1`, tag `formula-v1-frozen`) | Built, with a package-level variant |
 | Reachability cross-check with govulncheck | Experimental, on branch [`reachability-experimental`](https://github.com/mehwishnasir03/depchain/tree/reachability-experimental) |
 | Besu and Solana Agave | Release discovery only |
+| Upgrade advisor: compare two releases (`GET /scans/{a}/compare/{b}`) | Built |
 | Historical CVE backtest, AUC / precision@k evaluation | Planned |
 | Web dashboard | Planned (REST API + Swagger exist) |
 | Deployment on Huawei Cloud (ECS, RDS for PostgreSQL, DCS for Redis) | Planned |
@@ -55,7 +56,7 @@ docker compose exec backend python -m pytest -q \
   --ignore=tests/test_reachability.py --ignore=tests/test_oracle_eval.py
 ```
 
-Expected: `362 passed, 3 skipped`.
+Expected: `373 passed, 3 skipped`.
 
 The two `--ignore` flags only matter on the `reachability-experimental` branch,
 where the unfinished reachability and oracle test files live. Running them
@@ -90,4 +91,4 @@ This prints health, clients, the scan, exposure and the highest risk findings.
 - `backend/app/ai/` AI explanations: facts, prompt, verifier, model client
 - `docs/` architecture, database, risk methodology, threat model, evaluation, AI explanations
 
-See `docs/` for details.
+See `docs/` for details, and `docs/ROADMAP.md` for the plan.
