@@ -1,0 +1,35 @@
+{
+  "name": "agave",
+  "description": "Index of architectural zone taxonomies for the Solana Agave validator. A zone is a set of first-party workspace crates (glob patterns over crate names) and a role; every third-party crate reachable from those crates through Cargo.lock's dependency edges becomes a candidate for the role. The role vocabulary is the same as Geth's, so scores are comparable across clients. 'applies_to_versions' is matched against the major.minor prefix of a release's version tag.",
+  "roles": {
+    "consensus": "Block production and validation: chain rules, EVM execution, state transition, fork choice and the beacon/engine boundary.",
+    "p2p_networking": "Peer-to-peer transport and the wire protocols that exchange blocks, transactions and state between nodes.",
+    "rpc_surface": "External query and control interfaces: JSON-RPC, GraphQL, the JS console and their Go clients.",
+    "storage": "On-disk databases and the Merkle/trie structures that persist and read chain state.",
+    "cryptography": "Primitive cryptographic algorithms and third-party bindings used for hashing, signatures and proofs.",
+    "cli_tooling": "Command-line entry points and the build/test tooling shipped inside the repository.",
+    "other": "Repository subsystems that are none of the above: account and key management, monitoring, serialization helpers and test support."
+  },
+  "layouts": [
+    {
+      "id": "agave-v2-v4",
+      "file": "agave_zones_v2_v4.json",
+      "applies_to_versions": [
+        "2.0",
+        "2.1",
+        "2.2",
+        "2.3",
+        "3.0",
+        "3.1",
+        "4.0",
+        "4.1",
+        "4.2",
+        "4.3",
+        "4.4",
+        "4.5"
+      ],
+      "source_release": "Agave v2.0.25, v3.0.14 and v4.5.1 (workspace crates read from each release's root Cargo.lock)",
+      "notes": "Crate names change between release lines (for example solana-sdk and solana-program left the workspace after v2.0; agave-votor and agave-xdp arrived later), so one layout lists the names of all three releases. Patterns that match no crate in a given release are reported per scan as dead patterns rather than hidden."
+    }
+  ]
+}

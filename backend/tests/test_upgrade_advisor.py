@@ -157,3 +157,18 @@ def test_compare_rejects_different_clients(client, make_scan):
     b = make_scan([], client_slug="besu")
     r = client.get(f"/scans/{a}/compare/{b}")
     assert r.status_code == 400 and "same client" in r.json()["detail"]
+
+
+# --- polish: grammar and the target version of removed advisories -----------
+
+def test_verdict_uses_singular_for_one_advisory():
+    text = verdict({"removed": 1, "removed_high": 1, "removed_kev": 1, "added": 0,
+                    "added_high": 0, "added_kev": 0, "remaining": 0}, "a", "b")
+    assert "removes 1 known advisory (" in text
+    assert "It removes 1 known-exploited advisory." in text
+
+
+def test_removed_advisory_shows_the_package_version_in_the_target_release():
+    r = compare([_e("x/crypto", "CVE-1", "v1", 9.1)], [], {"x/crypto": "v9"})
+    assert (r.removed[0].from_version, r.removed[0].to_version) == ("v1", "v9")
+    assert compare([_e("gone", "CVE-2", "v1", 5)], [], {}).removed[0].to_version is None

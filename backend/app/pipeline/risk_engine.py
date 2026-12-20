@@ -304,6 +304,17 @@ def _load_hub_free_exposures(scan: Any) -> dict[int, list[tuple[str, float]]]:
     return dict(result)
 
 
+def _is_cargo_scan(scan_id: int) -> bool:
+    """True when the scan's client is a Rust (Cargo) client."""
+    db = SessionLocal()
+    try:
+        scan = db.get(Scan, scan_id)
+        release = db.get(Release, scan.release_id) if scan is not None else None
+        return structure.is_cargo_client(getattr(release, "client", None))
+    finally:
+        db.close()
+
+
 def assign_risk(
     scan_id: int,
     *,
@@ -336,6 +347,13 @@ def assign_risk(
                 "Scan %s: could not parse injected go-list graph (%s); all "
                 "findings marked unavailable", scan_id, graph_error
             )
+    elif _is_cargo_scan(scan_id):
+        # The package-level variant needs Go's package graph; a Rust client
+        # has none, so its findings are scored with the main formula only.
+        graph_error = (
+            "package-level applicability is only available for Go clients; "
+            "this client's findings are scored with the main formula only"
+        )
     else:
         try:
             if docker_client is None:

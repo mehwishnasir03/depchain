@@ -85,7 +85,15 @@ def _best_per_key(entries: list[dict[str, Any]]) -> dict[tuple[str, str], dict[s
     return best
 
 
-def compare(from_entries: list[dict[str, Any]], to_entries: list[dict[str, Any]]) -> Comparison:
+def compare(
+    from_entries: list[dict[str, Any]],
+    to_entries: list[dict[str, Any]],
+    to_versions: dict[str, str] | None = None,
+) -> Comparison:
+    """``to_versions`` (package -> version in the target release) fills in the
+    target version of removed advisories, whose package usually still exists
+    in the target release, just at a fixed version."""
+    to_versions = to_versions or {}
     a = _best_per_key(from_entries)
     b = _best_per_key(to_entries)
     result = Comparison()
@@ -97,7 +105,7 @@ def compare(from_entries: list[dict[str, Any]], to_entries: list[dict[str, Any]]
             advisory_key=k[1],
             summary=src.get("summary"),
             from_version=ea.get("version") if ea else None,
-            to_version=eb.get("version") if eb else None,
+            to_version=eb.get("version") if eb else to_versions.get(k[0]),
             from_score=round(ea["final_score"], 2) if ea else None,
             to_score=round(eb["final_score"], 2) if eb else None,
             is_kev=bool((ea or {}).get("is_kev") or (eb or {}).get("is_kev")),
@@ -114,13 +122,18 @@ def compare(from_entries: list[dict[str, Any]], to_entries: list[dict[str, Any]]
     return result
 
 
+def _advisories(n: int) -> str:
+    return "advisory" if n == 1 else "advisories"
+
+
 def verdict(counts: dict[str, int], from_tag: str, to_tag: str) -> str:
     """One factual sentence for operators. Never claims a release is safe."""
     removed, added = counts["removed"], counts["added"]
     rh, ah = counts["removed_high"], counts["added_high"]
     rk, ak = counts["removed_kev"], counts["added_kev"]
     parts = [
-        f"Moving from {from_tag} to {to_tag} removes {removed} known advisories "
+        f"Moving from {from_tag} to {to_tag} removes {removed} known "
+        f"{_advisories(removed)} "
         f"({rh} scored 7.0 or higher, {rk} known exploited) and adds {added} "
         f"({ah} scored 7.0 or higher, {ak} known exploited); "
         f"{counts['remaining']} remain."
@@ -134,6 +147,6 @@ def verdict(counts: dict[str, int], from_tag: str, to_tag: str) -> str:
     else:
         parts.append("On known, scored advisories the upgrade makes no high-risk difference.")
     if rk > 0 and ak == 0:
-        parts.append(f"It removes {rk} known-exploited advisories.")
+        parts.append(f"It removes {rk} known-exploited {_advisories(rk)}.")
     parts.append("This covers known advisories only, not unknown flaws.")
     return " ".join(parts)

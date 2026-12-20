@@ -1,0 +1,90 @@
+# Synthetic, Agave-shaped Cargo.lock for tests (not copied from a release).
+# Workspace crates have no "source"; two versions of "rand" are locked, so
+# references to it carry a version, as Cargo writes them.
+version = 4
+
+[[package]]
+name = "agave-validator"
+version = "4.5.1"
+dependencies = [
+ "clap",
+ "solana-core",
+]
+
+[[package]]
+name = "solana-core"
+version = "4.5.1"
+dependencies = [
+ "solana-gossip",
+ "solana-ledger",
+ "solana-rpc",
+]
+
+[[package]]
+name = "solana-gossip"
+version = "4.5.1"
+dependencies = [
+ "quinn",
+ "rand 0.8.5",
+]
+
+[[package]]
+name = "solana-ledger"
+version = "4.5.1"
+dependencies = [
+ "rocksdb",
+]
+
+[[package]]
+name = "solana-rpc"
+version = "4.5.1"
+dependencies = [
+ "jsonrpc-core",
+ "rand 0.9.1",
+]
+
+[[package]]
+name = "clap"
+version = "4.5.20"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+
+[[package]]
+name = "quinn"
+version = "0.11.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+dependencies = [
+ "rustls",
+]
+
+[[package]]
+name = "rustls"
+version = "0.23.20"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+
+[[package]]
+name = "rand"
+version = "0.8.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+
+[[package]]
+name = "rand"
+version = "0.9.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+
+[[package]]
+name = "rocksdb"
+version = "0.23.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+dependencies = [
+ "librocksdb-sys 0.17.1+9.9.3 (registry+https://github.com/rust-lang/crates.io-index)",
+]
+
+[[package]]
+name = "librocksdb-sys"
+version = "0.17.1+9.9.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+
+[[package]]
+name = "jsonrpc-core"
+version = "18.0.0"
+source = "git+https://github.com/example/jsonrpc?rev=abc#abc"

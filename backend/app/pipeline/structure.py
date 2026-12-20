@@ -73,7 +73,7 @@ from app.db.models import (
     ReleaseDependency,
     Scan,
 )
-from app.pipeline import fetch, go_graph
+from app.pipeline import cargo_graph, fetch, go_graph
 
 logger = logging.getLogger(__name__)
 
@@ -125,6 +125,23 @@ def _now() -> datetime:
 def default_zones_path() -> Path:
     """``backend/app/taxonomy/geth_zones.json``."""
     return Path(__file__).resolve().parent.parent / "taxonomy" / ZONES_FILE_NAME
+
+
+# Zone taxonomies of clients other than Geth, by client slug.
+CLIENT_ZONES_FILES = {"agave": "agave_zones.json"}
+
+
+def zones_file_name_for(client_slug: str | None) -> str:
+    """The taxonomy index a client's scans are judged with (Geth's by default)."""
+    return CLIENT_ZONES_FILES.get(client_slug or "", ZONES_FILE_NAME)
+
+
+def zones_path_for(client_slug: str | None) -> Path:
+    return default_zones_path().parent / zones_file_name_for(client_slug)
+
+
+def is_cargo_client(client: Any) -> bool:
+    return getattr(client, "dependency_manager", None) == cargo_graph.CARGO_DEPENDENCY_MANAGER
 
 
 # --- taxonomy --------------------------------------------------------------
@@ -456,6 +473,31 @@ def parse_go_packages(listing: str) -> GoGraph:
             if package.get("Error"):
                 graph.load_errors += 1
 
+    return graph
+
+
+def graph_from_cargo_lock(lock: cargo_graph.CargoLock) -> GoGraph:
+    """The same graph shape as Go's, built from ``Cargo.lock``.
+
+    Nodes are crate versions (``name@version``). Workspace crates play the
+    part of Go's first-party packages, with the crate name as the "relative
+    path" that zone patterns match; every third-party crate is its own
+    "module", keyed by ``name@version`` because Cargo can lock two versions
+    of one crate.
+    """
+    graph = GoGraph(main_module=cargo_graph.ROOT_REF, packages={}, main_relative={})
+    for key, package in lock.packages.items():
+        graph.packages[key] = GoPackage(
+            import_path=key,
+            imports=package.dependencies,
+            module_path=None if package.is_local else key,
+            module_version=None if package.is_local else package.version,
+            is_main=package.is_local,
+        )
+        if package.is_local:
+            graph.main_relative[key] = package.name
+        else:
+            graph.dependency_modules[key] = package.version
     return graph
 
 
@@ -899,6 +941,7 @@ def assign_structure(
     volume: str | None = None,
     zones_file: ZonesFile | None = None,
     metadata: go_graph.GoMetadata | None = None,
+    cargo_lock_text: str | None = None,
 ) -> StructureResult | None:
     """Compute and store structural exposure for one scan.
 
@@ -934,16 +977,58 @@ def assign_structure(
 
     _record_state(db, scan, STATUS_RUNNING)
 
+    release = db.get(Release, scan.release_id)
+    client = getattr(release, "client", None)
+    cargo = is_cargo_client(client)
     try:
         if zones_file is not None:
             zones = zones_file
         else:
-            release = db.get(Release, scan.release_id)
             version_tag = getattr(release, "version_tag", None)
-            zones = load_zones(version_tag=version_tag)
+            zones = load_zones(
+                zones_path_for(getattr(client, "slug", None)), version_tag=version_tag
+            )
     except StructureError as exc:
         _record_state(db, scan, STATUS_FAILED, failure_reason=str(exc))
         return None
+
+    if cargo:
+        try:
+            if cargo_lock_text is None:
+                if docker_client is None:
+                    docker_client = fetch._docker_client()
+                if volume is None:
+                    volume = fetch.output_volume_name(scan_id)
+                cargo_lock_text = cargo_graph.read_cargo_lock(
+                    docker_client, volume, fetch.FETCH_IMAGE
+                )
+            lock = cargo_graph.parse_cargo_lock(cargo_lock_text)
+            graph = graph_from_cargo_lock(lock)
+        except cargo_graph.CargoLockError as exc:
+            _record_state(db, scan, STATUS_FAILED, failure_reason=str(exc))
+            return None
+        except Exception as exc:  # noqa: BLE001 - never leave the phase 'running'
+            logger.exception("Unhandled error reading Cargo.lock for scan %s", scan_id)
+            _record_state(
+                db, scan, STATUS_FAILED, failure_reason=f"structure analysis failed: {exc}"
+            )
+            return None
+        computation = compute_structure(graph, zones)
+        computation.warnings.extend(lock.warnings)
+        computation.warnings.append(
+            "Rust graph is crate-level and comes from Cargo.lock, which also "
+            "includes workspace dev-dependencies and every platform's crates; "
+            "distances can be shorter than in the built validator"
+        )
+        try:
+            return _persist(db, scan, zones_file=zones, graph=graph,
+                            computation=computation, graph_source="cargo-lock")
+        except Exception as exc:  # noqa: BLE001 - never leave the phase 'running'
+            db.rollback()
+            logger.exception("Could not store structural assignments for scan %s", scan_id)
+            _record_state(db, scan, STATUS_FAILED,
+                          failure_reason=f"could not store structural assignments: {exc}")
+            return None
 
     try:
         if metadata is None:
@@ -986,6 +1071,7 @@ def _persist(
     zones_file: ZonesFile,
     graph: GoGraph,
     computation: Computation,
+    graph_source: str = "go-list",
 ) -> StructureResult:
     """Replace this scan's role assignments and record the outcome.
 
@@ -1012,6 +1098,7 @@ def _persist(
         "go_dependency_modules": len(graph.dependency_modules),
         "go_load_errors": graph.load_errors,
         "method": METHOD_RULE,
+        "graph_source": graph_source,
     }
     result.zones = [
         {
@@ -1025,11 +1112,15 @@ def _persist(
 
     dependencies = _load_dependencies(db, scan_id)
     result.dependency_total = len(dependencies)
-    golang_id_by_name = {
-        package_name: dependency_version_id
-        for dependency_version_id, ecosystem, package_name, _version in dependencies
-        if ecosystem == GO_ECOSYSTEM
-    }
+    # Graph node -> dependency row. Go modules are keyed by module path (one
+    # version per build); Cargo crates by name@version (Cargo can lock two).
+    golang_id_by_name: dict[str, int] = {}
+    for dependency_version_id, ecosystem, package_name, version in dependencies:
+        if graph_source == "cargo-lock":
+            if ecosystem == cargo_graph.CARGO_ECOSYSTEM:
+                golang_id_by_name[cargo_graph.package_key(package_name, version)] = dependency_version_id
+        elif ecosystem == GO_ECOSYSTEM:
+            golang_id_by_name[package_name] = dependency_version_id
 
     role_ids = _get_or_create_roles(db, zones_file)
 

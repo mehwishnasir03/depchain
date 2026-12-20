@@ -3,7 +3,14 @@
 from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.orm import Session
 
-from app.db.models import Client, Release, Scan
+from app.db.models import (
+    Client,
+    Dependency,
+    DependencyVersion,
+    Release,
+    ReleaseDependency,
+    Scan,
+)
 from app.db.session import get_db
 from app.pipeline import risk_engine
 from app.pipeline.scored_findings import scored_findings
@@ -25,6 +32,23 @@ def _scan_and_release(db: Session, scan_id: int) -> tuple[Scan, Release]:
     return scan, db.get(Release, scan.release_id)
 
 
+def _package_versions(db: Session, scan_id: int) -> dict[str, str]:
+    """package name -> version(s) in a scan (comma-joined when several are locked)."""
+    rows = (
+        db.query(Dependency.package_name, DependencyVersion.version)
+        .join(DependencyVersion, DependencyVersion.dependency_id == Dependency.id)
+        .join(ReleaseDependency, ReleaseDependency.dependency_version_id == DependencyVersion.id)
+        .filter(ReleaseDependency.scan_id == scan_id)
+        .all()
+    )
+    versions: dict[str, list[str]] = {}
+    for name, version in rows:
+        versions.setdefault(name, [])
+        if version not in versions[name]:
+            versions[name].append(version)
+    return {name: ", ".join(sorted(v)) for name, v in versions.items()}
+
+
 @router.get("/scans/{from_scan_id}/compare/{to_scan_id}", response_model=UpgradeAdvice)
 def compare_scans(from_scan_id: int, to_scan_id: int, db: Session = Depends(get_db)) -> UpgradeAdvice:
     """What changes in known, scored risk when moving from one release to another."""
@@ -40,7 +64,7 @@ def compare_scans(from_scan_id: int, to_scan_id: int, db: Session = Depends(get_
 
     entries_a = scored_findings(db, from_scan_id)
     entries_b = scored_findings(db, to_scan_id)
-    result = compare(entries_a, entries_b)
+    result = compare(entries_a, entries_b, _package_versions(db, to_scan_id))
     counts = result.counts()
 
     def side(scan: Scan, rel: Release, entries: list) -> ScanSide:

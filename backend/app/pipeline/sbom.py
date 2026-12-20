@@ -26,8 +26,9 @@ from typing import Any
 from sqlalchemy.orm import Session
 
 from app.db.models import Dependency, DependencyVersion, ReleaseDependency, Sbom, Scan
-from app.pipeline import go_graph, parse_sbom
+from app.pipeline import cargo_graph, go_graph, parse_sbom
 from app.pipeline.fetch import (
+    FETCH_IMAGE,
     STATUS_FAILED,
     STATUS_SUCCEEDED,
     _docker_client,
@@ -242,6 +243,9 @@ def generate_sbom(
             ),
         )
         return None, None
+
+    if release.client.dependency_manager == cargo_graph.CARGO_DEPENDENCY_MANAGER:
+        return _generate_cargo_sbom(db, scan, docker_client, volume, repo_url, version_tag)
 
     _record_state(
         db,
@@ -525,6 +529,112 @@ def generate_sbom(
     for warning in result.warnings:
         logger.warning("Scan %s: %s", scan_id, warning)
 
+    return sbom, result
+
+
+def _generate_cargo_sbom(
+    db: Session,
+    scan: Scan,
+    docker_client: Any,
+    volume: str,
+    repo_url: str,
+    version_tag: str,
+) -> tuple[Sbom | None, ParseResult | None]:
+    """Rust clients: build the SBOM from the workspace's root ``Cargo.lock``.
+
+    See ``cargo_graph`` for why Syft is not used here. The document is a
+    normal CycloneDX SBOM, stored and parsed exactly like Syft's, and it
+    carries the dependency graph, so depth and directness are known.
+    """
+    scan_id = scan.id
+    generator = f"{cargo_graph.GENERATOR_NAME} {cargo_graph.GENERATOR_VERSION}"
+    _record_state(
+        db, scan, SBOM_STATUS_RUNNING,
+        started_at=_now().isoformat(), generator=generator, source_volume=volume,
+    )
+    try:
+        if docker_client is None:
+            docker_client = _docker_client()
+        try:
+            docker_client.volumes.get(volume)
+        except Exception as exc:  # noqa: BLE001
+            raise SbomError(
+                f"source volume {volume} is not present ({type(exc).__name__}: "
+                f"{exc}). Run the fetch step for this scan first."
+            ) from exc
+        _ensure_image(docker_client, FETCH_IMAGE)
+        text = cargo_graph.read_cargo_lock(docker_client, volume, FETCH_IMAGE)
+        lock = cargo_graph.parse_cargo_lock(text)
+        document = cargo_graph.to_cyclonedx(
+            lock, source_name=_repo_module_name(repo_url) or version_tag,
+            version_tag=version_tag,
+        )
+        if not document["components"]:
+            raise SbomError("Cargo.lock lists no third-party crates")
+    except (SbomError, cargo_graph.CargoLockError) as exc:
+        _record_state(db, scan, SBOM_STATUS_FAILED, failure_reason=str(exc))
+        return None, None
+    except Exception as exc:  # noqa: BLE001 - row must never stay 'running'
+        _record_state(
+            db, scan, SBOM_STATUS_FAILED,
+            failure_reason=f"could not read Cargo.lock: {type(exc).__name__}: {exc}",
+        )
+        return None, None
+
+    raw = json.dumps(document, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    content_hash = hashlib.sha256(raw).hexdigest()
+    component_count = len(document["components"])
+
+    existing = (
+        db.query(Sbom)
+        .filter(Sbom.scan_id == scan_id, Sbom.content_hash == content_hash)
+        .first()
+    )
+    if existing is not None:
+        _record_state(
+            db, scan, SBOM_STATUS_SUCCEEDED,
+            sbom_id=existing.id, content_hash=content_hash,
+            component_count=component_count, generator=generator,
+            note="an identical SBOM was already stored for this scan",
+        )
+        return existing, None
+
+    sbom = Sbom(scan_id=scan_id, format=SBOM_FORMAT, content_hash=content_hash,
+                raw_sbom=document)
+    db.add(sbom)
+    db.commit()
+    db.refresh(sbom)
+
+    try:
+        result = parse_sbom.parse_sbom(db, scan_id, document)
+    except parse_sbom.SbomParseError as exc:
+        _record_state(
+            db, scan, SBOM_STATUS_FAILED, sbom_id=sbom.id, content_hash=content_hash,
+            failure_reason=f"stored SBOM could not be parsed: {exc}",
+        )
+        return None, None
+
+    _record_state(
+        db, scan, SBOM_STATUS_SUCCEEDED,
+        sbom_id=sbom.id,
+        content_hash=content_hash,
+        component_count=component_count,
+        generator=generator,
+        graph_available=result.graph_available,
+        graph_source="cargo-lock",
+        parse=result.as_dict(),
+        cargo={
+            "lock_version": lock.lock_version,
+            "workspace_crates": len(lock.local),
+            "third_party_crates": len(lock.external),
+            "direct": len(cargo_graph.direct_dependencies(lock)),
+        },
+        warnings=list(result.warnings) + list(lock.warnings),
+    )
+    logger.info(
+        "Scan %s: SBOM %s built from Cargo.lock (%d crates, %d workspace crates)",
+        scan_id, sbom.id, component_count, len(lock.local),
+    )
     return sbom, result
 
 

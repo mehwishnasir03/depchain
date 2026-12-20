@@ -453,7 +453,7 @@ def start_structure(
     return StructureAccepted(
         scan_id=scan_id,
         status=structure.STATUS_PENDING,
-        zones_file=structure.ZONES_FILE_NAME,
+        zones_file=structure.zones_file_name_for(scan.release.client.slug),
     )
 
 
