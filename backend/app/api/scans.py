@@ -300,6 +300,13 @@ def list_findings(
             "with a numeric score is preferred."
         ),
     ),
+    kind: str | None = Query(
+        default=None,
+        description=(
+            "Only this kind: 'vulnerability', or a RustSec informational kind "
+            "('unmaintained', 'unsound', 'notice')"
+        ),
+    ),
     limit: int = Query(default=200, ge=1, le=5000),
     offset: int = Query(default=0, ge=0),
 ) -> FindingList:
@@ -342,10 +349,21 @@ def list_findings(
         .all()
     )
 
+    kinds = vuln_match.effective_kinds([
+        (finding.dependency_version_id, vulnerability.osv_id, vulnerability.source_json)
+        for finding, vulnerability, _v, _d, _l in ordered
+    ])
     entries = [
-        _finding_entry(finding, vulnerability, version, dependency, link)
+        _finding_entry(finding, vulnerability, version, dependency, link,
+                       kinds[(finding.dependency_version_id, vulnerability.osv_id)])
         for finding, vulnerability, version, dependency, link in ordered
     ]
+    by_kind: dict[str, set] = {}
+    for entry in entries:
+        by_kind.setdefault(entry.kind, set()).add((entry.dependency_version_id, entry.advisory_key))
+    advisories_by_kind = {k: len(v) for k, v in sorted(by_kind.items())}
+    if kind is not None:
+        entries = [entry for entry in entries if entry.kind == kind]
     distinct_advisories = len(
         {(entry.dependency_version_id, entry.advisory_key) for entry in entries}
     )
@@ -356,6 +374,7 @@ def list_findings(
         total=len(entries),
         distinct_advisories=distinct_advisories,
         kev_count=sum(1 for entry in selected if entry.is_kev),
+        advisories_by_kind=advisories_by_kind,
         entries=selected[offset : offset + limit],
         warnings=list(vuln_match.vuln_state(scan).get("warnings") or []),
     )
@@ -367,6 +386,7 @@ def _finding_entry(
     version: DependencyVersion,
     dependency: Dependency,
     link: ReleaseDependency,
+    kind: str | None = None,
 ) -> FindingEntry:
     metadata = vuln_match.depchain_metadata(vulnerability.source_json)
     return FindingEntry(
@@ -388,6 +408,8 @@ def _finding_entry(
         published_at=vulnerability.published_at,
         severity_label=metadata.get("severity_label"),
         cvss_score_source=metadata.get("cvss_score_source"),
+        kind=kind or vuln_match.advisory_kind(vulnerability.source_json),
+        categories=vuln_match.advisory_categories(vulnerability.source_json),
     )
 
 

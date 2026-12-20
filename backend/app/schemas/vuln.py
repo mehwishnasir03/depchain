@@ -41,6 +41,10 @@ class FindingEntry(BaseModel):
     # "record", "alias:<osv_id>", or None when no vector could be scored.
     severity_label: str | None = None
     cvss_score_source: str | None = None
+    # "vulnerability", or a RustSec informational kind ("unmaintained",
+    # "unsound", "notice"): a warning about the crate, not a vulnerability.
+    kind: str = "vulnerability"
+    categories: list[str] = []
 
 
 class FindingList(BaseModel):
@@ -52,6 +56,8 @@ class FindingList(BaseModel):
     # findings: two records for one CVE count once here but twice in ``total``.
     distinct_advisories: int
     kev_count: int
+    # Distinct advisories per kind ("vulnerability", "unmaintained", ...).
+    advisories_by_kind: dict[str, int] = {}
     entries: list[FindingEntry]
     warnings: list[str] = []
 

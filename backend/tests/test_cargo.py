@@ -323,3 +323,87 @@ def test_risk_step_skips_the_go_graph_for_rust_clients(agave_scan):
     state = _state(agave_scan, "risk")
     assert state["status"] == "succeeded"
     assert any("only available for Go clients" in w for w in state.get("warnings", []))
+
+
+# --- RustSec informational advisories ------------------------------------------
+
+from app.db.models import Evidence, Finding, RiskScore, Vulnerability  # noqa: E402
+from app.pipeline import vuln_match  # noqa: E402
+
+
+def _rustsec(informational=None, categories=()):
+    return {"affected": [{"database_specific": {"informational": informational,
+                                                "categories": list(categories), "cvss": None}}]}
+
+
+def test_advisory_kind_reads_rustsec_informational():
+    assert vuln_match.advisory_kind(_rustsec("unmaintained")) == "unmaintained"
+    assert vuln_match.advisory_kind(_rustsec("unsound")) == "unsound"
+    assert vuln_match.advisory_kind(_rustsec("something-new")) == "notice"
+    assert vuln_match.advisory_kind(_rustsec(None, ["memory-corruption"])) == "vulnerability"
+    assert vuln_match.advisory_kind({"affected": [{}]}) == "vulnerability"
+    assert vuln_match.advisory_kind(None) == "vulnerability"
+    assert vuln_match.advisory_categories(_rustsec(None, ["denial-of-service"])) == ["denial-of-service"]
+
+
+def test_ghsa_copy_of_an_unsound_advisory_shares_its_kind():
+    rustsec = {**_rustsec("unsound"), "id": "RUSTSEC-1"}
+    ghsa = {"id": "GHSA-1", "aliases": ["RUSTSEC-1"]}
+    other_version = {"id": "GHSA-2", "aliases": ["RUSTSEC-1"]}
+    kinds = vuln_match.effective_kinds([(1, "RUSTSEC-1", rustsec), (1, "GHSA-1", ghsa),
+                                        (2, "GHSA-2", other_version)])
+    assert kinds[(1, "GHSA-1")] == "unsound"
+    assert kinds[(2, "GHSA-2")] == "vulnerability"   # different dependency version: not linked
+
+
+@pytest.fixture()
+def agave_findings(agave_scan):
+    _generate(agave_scan, _Docker())
+    db = SessionLocal()
+    made = []
+    try:
+        def dv_id(name, version):
+            return (db.query(DependencyVersion.id)
+                    .join(Dependency, Dependency.id == DependencyVersion.dependency_id)
+                    .filter(Dependency.package_name == name, DependencyVersion.version == version)
+                    .scalar())
+        for osv_id, name, version, source in [
+            ("RUSTSEC-T-1", "rand", "0.8.5", {**_rustsec("unsound")}),
+            ("GHSA-T-1", "rand", "0.8.5", {"aliases": ["RUSTSEC-T-1"]}),
+            ("RUSTSEC-T-2", "clap", "4.5.20", _rustsec("unmaintained")),
+            ("RUSTSEC-T-3", "rocksdb", "0.23.0", _rustsec(None, ["memory-corruption"])),
+        ]:
+            v = Vulnerability(osv_id=osv_id, summary=f"summary {osv_id}", is_kev=False, source_json=source)
+            db.add(v)
+            db.flush()
+            made.append(v.id)
+            db.add(Finding(scan_id=agave_scan, dependency_version_id=dv_id(name, version), vulnerability_id=v.id))
+        db.commit()
+        yield agave_scan
+    finally:
+        ids = [r[0] for r in db.query(RiskScore.id).join(Finding, Finding.id == RiskScore.finding_id)
+               .filter(Finding.scan_id == agave_scan).all()]
+        db.query(Evidence).filter(Evidence.risk_score_id.in_(ids)).delete(synchronize_session=False)
+        db.query(RiskScore).filter(RiskScore.id.in_(ids)).delete(synchronize_session=False)
+        db.query(Finding).filter(Finding.scan_id == agave_scan).delete(synchronize_session=False)
+        db.query(Vulnerability).filter(Vulnerability.id.in_(made)).delete(synchronize_session=False)
+        db.commit()
+        db.close()
+
+
+def test_findings_api_labels_and_counts_kinds(client, agave_findings):
+    body = client.get(f"/scans/{agave_findings}/findings").json()
+    kinds = {e["osv_id"]: e["kind"] for e in body["entries"]}
+    assert kinds == {"RUSTSEC-T-1": "unsound", "GHSA-T-1": "unsound",
+                     "RUSTSEC-T-2": "unmaintained", "RUSTSEC-T-3": "vulnerability"}
+    assert body["advisories_by_kind"] == {"unmaintained": 1, "unsound": 2, "vulnerability": 1}
+    real = client.get(f"/scans/{agave_findings}/findings?kind=vulnerability").json()
+    assert [e["osv_id"] for e in real["entries"]] == ["RUSTSEC-T-3"]
+    assert real["entries"][0]["categories"] == ["memory-corruption"]
+
+
+def test_risk_step_splits_unscored_findings_by_kind(agave_findings):
+    risk_engine.assign_risk(agave_findings)
+    state = _state(agave_findings, "risk")
+    assert state["unscored_by_kind"] == {"unmaintained": 1, "unsound": 2, "vulnerability": 1}
+    assert {u["osv_id"]: u["kind"] for u in state["unscored"]}["RUSTSEC-T-3"] == "vulnerability"

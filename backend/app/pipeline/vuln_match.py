@@ -127,6 +127,69 @@ def advisory_key(cve_id: str | None, osv_id: str) -> str:
     return cve_id or osv_id
 
 
+# RustSec marks advisories that are not vulnerabilities as "informational":
+# "unmaintained" (nobody fixes the crate any more), "unsound" (safe code can
+# misbehave; usually no known exploit) or "notice". OSV carries this in
+# affected[].database_specific.informational. Such records have no CVSS by
+# design, so they are reported apart from real vulnerabilities.
+KIND_VULNERABILITY = "vulnerability"
+INFORMATIONAL_KINDS = ("unmaintained", "unsound", "notice")
+
+
+def advisory_kind(source_json: Any) -> str:
+    """"vulnerability", or RustSec's informational kind for this record."""
+    if isinstance(source_json, dict):
+        for affected in source_json.get("affected") or []:
+            info = ((affected or {}).get("database_specific") or {}).get("informational")
+            if isinstance(info, str) and info.strip():
+                kind = info.strip().lower()
+                return kind if kind in INFORMATIONAL_KINDS else "notice"
+    return KIND_VULNERABILITY
+
+
+def advisory_categories(source_json: Any) -> list[str]:
+    """RustSec categories such as "memory-corruption" or "denial-of-service"."""
+    found: list[str] = []
+    if isinstance(source_json, dict):
+        for affected in source_json.get("affected") or []:
+            for cat in ((affected or {}).get("database_specific") or {}).get("categories") or []:
+                if isinstance(cat, str) and cat not in found:
+                    found.append(cat)
+    return found
+
+
+def linked_ids(source_json: Any) -> set[str]:
+    """Other ids the record names as the same or a related advisory."""
+    ids: set[str] = set()
+    if isinstance(source_json, dict):
+        for field_name in ("aliases", "related"):
+            ids.update(x for x in source_json.get(field_name) or [] if isinstance(x, str))
+    return ids
+
+
+def effective_kinds(records: list[tuple[Any, str, Any]]) -> dict[tuple[Any, str], str]:
+    """Kind per (dependency_version_id, osv_id), shared across linked records.
+
+    ``records`` holds (dependency_version_id, osv_id, source_json). A GHSA copy
+    of a RustSec "unsound" advisory carries no informational flag itself; when
+    it and the RustSec record name each other (aliases/related) for the same
+    dependency version, both get the informational kind.
+    """
+    own = {(dv, oid): advisory_kind(src) for dv, oid, src in records}
+    links = {(dv, oid): linked_ids(src) for dv, oid, src in records}
+    result = dict(own)
+    for (dv, oid), kind in own.items():
+        if kind != KIND_VULNERABILITY:
+            continue
+        for (dv2, oid2), kind2 in own.items():
+            if dv2 != dv or kind2 == KIND_VULNERABILITY:
+                continue
+            if oid2 in links[(dv, oid)] or oid in links[(dv2, oid2)]:
+                result[(dv, oid)] = kind2
+                break
+    return result
+
+
 def depchain_metadata(source_json: Any) -> dict[str, Any]:
     """Our derived severity/provenance block, or ``{}`` when absent.
 

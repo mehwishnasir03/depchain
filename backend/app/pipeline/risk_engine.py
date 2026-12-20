@@ -37,7 +37,7 @@ from app.db.models import (
     Vulnerability,
 )
 from app.db.session import SessionLocal
-from app.pipeline import fetch, go_graph, structure
+from app.pipeline import fetch, go_graph, structure, vuln_match
 from app.risk import config
 from app.risk.scoring import evidence_breakdown, pkg_level_score, score
 
@@ -396,6 +396,9 @@ def assign_risk(
         _record_state(db, scan, RISK_STATUS_RUNNING)
 
         findings = _load_findings_with_vulns(db, scan_id)
+        kinds = vuln_match.effective_kinds([
+            (f["dependency_version_id"], f["osv_id"], f.get("source_json")) for f in findings
+        ])
         role_exposures = _load_role_exposures(db, scan_id)
         hub_free_exposures = _load_hub_free_exposures(scan)
 
@@ -513,6 +516,11 @@ def assign_risk(
                         "ecosystem": finding["ecosystem"],
                         "osv_id": finding["osv_id"],
                         "advisory_key": finding["advisory_key"],
+                        "summary": finding.get("summary"),
+                        "kind": kinds.get(
+                            (finding["dependency_version_id"], finding["osv_id"]),
+                            vuln_match.KIND_VULNERABILITY,
+                        ),
                     }
                 )
                 continue
@@ -630,6 +638,12 @@ def assign_risk(
             "findings_scored": len(scored),
             "counts_by_severity_basis": dict(counts_by_basis),
             "unscored_count": len(unscored),
+            # Unscored findings split into real vulnerabilities with no
+            # published severity (review by hand) and RustSec warnings.
+            "unscored_by_kind": {
+                k: sum(1 for u in unscored if u["kind"] == k)
+                for k in sorted({u["kind"] for u in unscored})
+            },
             "unscored": unscored[:50],
             "context_unknown_count": context_unknown_count,
             "kev_floor_count": kev_floor_count,

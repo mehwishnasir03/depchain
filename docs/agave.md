@@ -35,6 +35,35 @@ All workspace crates of those three releases are matched (126, 140 and 128).
 Patterns for crates that a release does not have are reported per scan as
 dead patterns. Hub crates: `agave-validator` and `solana-core`.
 
+## RustSec warnings are not vulnerabilities
+
+Many Rust advisories come from RustSec and are marked *informational*:
+`unmaintained` (nobody maintains the crate any more), `unsound` (safe code can
+misbehave; usually no known exploit) or `notice`. They have no CVSS score by
+design. DepChain labels every finding with a `kind` (`vulnerability`,
+`unmaintained`, `unsound`, `notice`), counts advisories per kind
+(`GET /scans/{id}/findings` -> `advisories_by_kind`, filter with `?kind=`),
+and splits the risk step's unscored findings the same way (`unscored_by_kind`).
+A GHSA copy of a RustSec warning inherits its kind when the two records name
+each other for the same crate version. The score formula is unchanged.
+
+## First live result: Agave v4.5.0
+
+| Measure | Result |
+|---|---|
+| Agave's own workspace crates | 128 |
+| Third-party crates (root `Cargo.lock`) | 943, of which 290 used directly |
+| Findings / distinct advisories | 34 / 31 |
+| Known exploited (KEV) | 0 |
+| Findings with a CVSS score | 4 |
+| Findings with no severity at all | 25 |
+
+Most of the 25 are RustSec warnings (unmaintained or unsound crates). The rest
+are real vulnerabilities whose advisories publish no severity, for example a
+heap buffer overflow in `libz-sys` and stack overflows in `url` and
+`serde_json`: these cannot be ranked by the formula and must be reviewed by
+hand. The exact split per kind is recorded by the scan.
+
 ## Known limits (state these when presenting results)
 
 1. **Crate-level graph.** One crate depending on another is one hop, even if
