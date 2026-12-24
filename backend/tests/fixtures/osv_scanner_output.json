@@ -1,0 +1,206 @@
+{
+  "results": [
+    {
+      "source": {
+        "path": "<rootdir>/path/to/my/first/lockfile",
+        "type": "lockfile"
+      },
+      "packages": [
+        {
+          "package": {
+            "name": "author1/mine1",
+            "version": "1.2.3",
+            "ecosystem": "Packagist",
+            "purl": "pkg:composer/author1/mine1@1.2.3"
+          },
+          "groups": [
+            {
+              "ids": [
+                "OSV-1"
+              ],
+              "aliases": [
+                "OSV-1"
+              ],
+              "experimental_analysis": {
+                "OSV-1": {
+                  "called": false,
+                  "unimportant": false
+                }
+              },
+              "max_severity": ""
+            },
+            {
+              "ids": [
+                "OSV-5"
+              ],
+              "aliases": [
+                "OSV-5"
+              ],
+              "experimental_analysis": {
+                "OSV-5": {
+                  "called": true,
+                  "unimportant": false
+                }
+              },
+              "max_severity": ""
+            }
+          ],
+          "vulnerabilities": [
+            {
+              "id": "OSV-1",
+              "severity": [
+                {
+                  "score": "1"
+                }
+              ],
+              "summary": "Something scary!"
+            },
+            {
+              "id": "OSV-5",
+              "severity": [
+                {
+                  "score": "1"
+                }
+              ],
+              "summary": "Something scarier!"
+            }
+          ]
+        },
+        {
+          "package": {
+            "name": "mine1",
+            "version": "1.2.2",
+            "ecosystem": "npm",
+            "purl": "pkg:npm/mine1@1.2.2"
+          },
+          "groups": [
+            {
+              "ids": [
+                "OSV-1"
+              ],
+              "aliases": [
+                "OSV-1"
+              ],
+              "max_severity": ""
+            }
+          ],
+          "vulnerabilities": [
+            {
+              "id": "OSV-1",
+              "severity": [
+                {
+                  "score": "1"
+                }
+              ],
+              "summary": "Something scary!"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "source": {
+        "path": "<rootdir>/path/to/my/second/lockfile",
+        "type": "sbom"
+      },
+      "packages": [
+        {
+          "package": {
+            "name": "mine2",
+            "version": "3.2.5",
+            "ecosystem": "NuGet",
+            "purl": "pkg:nuget/mine2@3.2.5"
+          },
+          "dependency_groups": [
+            "dev"
+          ],
+          "groups": [
+            {
+              "ids": [
+                "OSV-2"
+              ],
+              "aliases": [
+                "OSV-2"
+              ],
+              "max_severity": ""
+            }
+          ],
+          "vulnerabilities": [
+            {
+              "id": "OSV-2",
+              "severity": [
+                {
+                  "score": "1"
+                }
+              ],
+              "summary": "Something less scary!"
+            }
+          ]
+        },
+        {
+          "package": {
+            "name": "author3/mine3",
+            "version": "0.4.1",
+            "ecosystem": "Packagist",
+            "purl": "pkg:composer/author3/mine3@0.4.1"
+          },
+          "dependency_groups": [
+            "build"
+          ],
+          "groups": [
+            {
+              "ids": [
+                "OSV-3"
+              ],
+              "aliases": [
+                "OSV-3"
+              ],
+              "experimental_analysis": {
+                "OSV-3": {
+                  "called": true,
+                  "unimportant": false
+                }
+              },
+              "max_severity": ""
+            },
+            {
+              "ids": [
+                "OSV-5"
+              ],
+              "aliases": [
+                "OSV-5"
+              ],
+              "max_severity": ""
+            }
+          ],
+          "vulnerabilities": [
+            {
+              "id": "OSV-3",
+              "severity": [
+                {
+                  "score": "1"
+                }
+              ],
+              "summary": "Something mildly scary!"
+            },
+            {
+              "id": "OSV-5",
+              "severity": [
+                {
+                  "score": "1"
+                }
+              ],
+              "summary": "Something scarier!"
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "experimental_config": {
+    "licenses": {
+      "summary": false,
+      "allowlist": null
+    }
+  }
+}

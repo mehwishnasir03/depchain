@@ -19,7 +19,7 @@ from app.db.models import (
 )
 
 
-def scored_findings(db: Session, scan_id: int) -> list[dict[str, Any]]:
+def scored_findings(db: Session, scan_id: int, with_source: bool = False) -> list[dict[str, Any]]:
     """All scored findings of a scan, highest score first, one per (dependency version, advisory)."""
     rows = (
         db.query(
@@ -74,6 +74,7 @@ def scored_findings(db: Session, scan_id: int) -> list[dict[str, Any]]:
                 "kev_floor_applied", "epss_known", "cvss_only_score",
                 "pkg_level_score", "pkg_applicability",
             )},
+            **({"source_json": source_json} if with_source else {}),
         }
         key = (dv_id, entry["advisory_key"])
         if key not in best or entry["final_score"] > best[key]["final_score"]:
