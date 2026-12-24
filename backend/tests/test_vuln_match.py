@@ -631,6 +631,45 @@ def test_no_longer_reported_vulnerability_is_removed_on_re_run(make_scan):
     assert _findings(scan_id) == []
 
 
+def test_re_run_removes_scored_findings_and_marks_risk_stale(make_scan):
+    """Regression: a re-run after the risk step used to fail on the risk_scores FK."""
+    from app.db.models import Evidence, Finding, RiskScore
+
+    scan_id = make_scan([("golang", "example.com/scored", "v1.0.0")])
+    populated = FakeServices(
+        vulns_by_package={("Go", "example.com/scored", "v1.0.0"): ["GO-2021-0001"]},
+        records={"GO-2021-0001": _record("GO-2021-0001")},
+    )
+    _run(scan_id, populated)
+    db = SessionLocal()
+    try:
+        finding = db.query(Finding).filter(Finding.scan_id == scan_id).one()
+        score = RiskScore(finding_id=finding.id, base_severity_component=0.5,
+                          exploitability_component=0.0, role_multiplier=1.0,
+                          exposure_multiplier=1.0, final_score=5.0)
+        db.add(score)
+        db.flush()
+        db.add(Evidence(risk_score_id=score.id, evidence_type="breakdown", content={}))
+        scan = db.get(Scan, scan_id)
+        scan.config_json = {**scan.config_json, "risk": {"status": "succeeded"}}
+        db.commit()
+        finding_id = finding.id
+    finally:
+        db.close()
+
+    second = _run(scan_id, FakeServices(vulns_by_package={}))
+
+    assert _state(scan_id)["status"] == "succeeded"
+    assert second.findings_removed == 1
+    db = SessionLocal()
+    try:
+        assert db.query(RiskScore).filter(RiskScore.finding_id == finding_id).count() == 0
+        risk = db.get(Scan, scan_id).config_json["risk"]
+        assert risk["status"] == "stale" and "run the risk step again" in risk["stale_reason"]
+    finally:
+        db.close()
+
+
 # --- failure handling -----------------------------------------------------
 
 

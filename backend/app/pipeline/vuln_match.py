@@ -26,10 +26,13 @@ from typing import Any, Callable
 from sqlalchemy.orm import Session
 
 from app.db.models import (
+    AiExplanation,
     Dependency,
     DependencyVersion,
+    Evidence,
     Finding,
     ReleaseDependency,
+    RiskScore,
     Scan,
     Vulnerability,
 )
@@ -312,6 +315,43 @@ class VulnMatchResult:
             "warnings": list(self.warnings),
             "provenance": dict(self.provenance),
         }
+
+
+def _delete_findings(db: Session, finding_ids: list[int]) -> None:
+    """Delete findings and what was derived from them (scores, evidence, AI notes).
+
+    A re-run can drop findings that an earlier risk step already scored; the
+    scores are derived data and are rebuilt by the next risk step.
+    """
+    if not finding_ids:
+        return
+    score_ids = [
+        r[0] for r in db.query(RiskScore.id).filter(RiskScore.finding_id.in_(finding_ids)).all()
+    ]
+    if score_ids:
+        db.query(Evidence).filter(Evidence.risk_score_id.in_(score_ids)).delete(
+            synchronize_session=False
+        )
+        db.query(RiskScore).filter(RiskScore.id.in_(score_ids)).delete(synchronize_session=False)
+    db.query(AiExplanation).filter(AiExplanation.finding_id.in_(finding_ids)).delete(
+        synchronize_session=False
+    )
+    db.query(Finding).filter(Finding.id.in_(finding_ids)).delete(synchronize_session=False)
+
+
+def _mark_risk_stale(scan: Scan, added: int, removed: int) -> None:
+    """Findings changed after a risk step: say so until the risk step runs again."""
+    config = dict(scan.config_json or {})
+    risk = dict(config.get("risk") or {})
+    if not risk:
+        return
+    risk["status"] = "stale"
+    risk["stale_reason"] = (
+        f"the vulnerability step changed the findings ({added} added, {removed} removed); "
+        "run the risk step again"
+    )
+    config["risk"] = risk
+    scan.config_json = config
 
 
 def _record_state(
@@ -719,12 +759,11 @@ def _persist(
     }
 
     to_remove = current.keys() - wanted
-    for pair in to_remove:
-        db.query(Finding).filter(Finding.id == current[pair]).delete(
-            synchronize_session=False
-        )
+    _delete_findings(db, [current[pair] for pair in to_remove])
 
     to_add = wanted - current.keys()
+    if to_remove or to_add:
+        _mark_risk_stale(scan, len(to_add), len(to_remove))
     for dv_id, vuln_id in to_add:
         db.add(
             Finding(
