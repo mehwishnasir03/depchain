@@ -64,6 +64,22 @@ heap buffer overflow in `libz-sys` and stack overflows in `url` and
 `serde_json`: these cannot be ranked by the formula and must be reviewed by
 hand. The exact split per kind is recorded by the scan.
 
+## Upgrade comparison: v2.0.24 -> v4.5.0
+
+Advisories per kind, from `GET /scans/{id}/findings` (`advisories_by_kind`):
+
+| Kind | v2.0.24 (Jan 2025) | v4.5.0 (Dec 2026) |
+|---|---|---|
+| Real vulnerabilities | 50 | 12 |
+| Unmaintained crates | 23 | 11 |
+| Unsound code | 27 | 8 |
+
+The upgrade advisor (`GET /scans/9/compare/8`) compares *scored* advisories
+only: 39 removed (2 scored 7.0 or higher), 1 added (none high), 5 remain.
+None were known exploited (KEV) in either release. Advisories with no
+published severity are not in that comparison; they are counted in the table
+above and listed for manual review.
+
 ## Known limits (state these when presenting results)
 
 1. **Crate-level graph.** One crate depending on another is one hop, even if
