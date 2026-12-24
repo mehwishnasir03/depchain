@@ -373,6 +373,9 @@ def _record_state(
     vuln_state["updated_at"] = _now().isoformat()
     if failure_reason is not None:
         vuln_state["failure_reason"] = failure_reason[:8000]
+    else:
+        # A new run must not show the failure of an earlier one.
+        vuln_state.pop("failure_reason", None)
     vuln_state.update(details)
     config["vuln"] = vuln_state
     scan.config_json = config

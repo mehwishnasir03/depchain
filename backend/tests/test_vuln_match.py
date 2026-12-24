@@ -643,6 +643,10 @@ def test_re_run_removes_scored_findings_and_marks_risk_stale(make_scan):
     _run(scan_id, populated)
     db = SessionLocal()
     try:
+        scan = db.get(Scan, scan_id)
+        scan.config_json = {**scan.config_json,
+                            "vuln": {**scan.config_json["vuln"], "failure_reason": "old failure"}}
+        db.commit()
         finding = db.query(Finding).filter(Finding.scan_id == scan_id).one()
         score = RiskScore(finding_id=finding.id, base_severity_component=0.5,
                           exploitability_component=0.0, role_multiplier=1.0,
@@ -660,6 +664,7 @@ def test_re_run_removes_scored_findings_and_marks_risk_stale(make_scan):
     second = _run(scan_id, FakeServices(vulns_by_package={}))
 
     assert _state(scan_id)["status"] == "succeeded"
+    assert "failure_reason" not in _state(scan_id)
     assert second.findings_removed == 1
     db = SessionLocal()
     try:
