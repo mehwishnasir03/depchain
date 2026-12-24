@@ -189,3 +189,17 @@ def test_api(client, fetched_geth_scan):
     comp = body["comparison"]
     assert comp["osv_scanner"]["advisories"] == 6 and comp["depchain"]["advisories"] == 0
     assert comp["overlap"]["only_osv_scanner"] == 6
+
+
+def test_a_group_pairs_with_its_own_advisory_not_one_that_merely_overlaps():
+    """Regression (Geth scan 7): an advisory whose ids also named another
+    advisory took that advisory's group, leaving the other one unmatched."""
+    x = {"name": "github.com/a/x", "version": "v1.0.0", "advisory_key": "CVE-1",
+         "ids": {"GO-A", "CVE-1", "GO-B"}, "primary": {"GO-A", "CVE-1"},
+         "kind": "vulnerability", "final_score": 5.0}
+    y = {"name": "github.com/a/x", "version": "v1.0.0", "advisory_key": "GO-B",
+         "ids": {"GO-B"}, "primary": {"GO-B"}, "kind": "vulnerability", "final_score": 4.0}
+    base = [_b("github.com/a/x", "1.0.0", ["GO-B", "GHSA-B"]),
+            _b("github.com/a/x", "1.0.0", ["CVE-1", "GO-A"])]
+    r = baseline.compare(base, [x, y])
+    assert r["overlap"]["both"] == 2 and r["overlap"]["only_depchain"] == 0

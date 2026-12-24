@@ -190,6 +190,26 @@ def _is_stdlib(name: str | None) -> bool:
     return name in ("stdlib", "toolchain")
 
 
+def _best_match(ids: set[str], group_ids: set[str], pool: list[dict[str, Any]],
+                taken: set[int]) -> dict[str, Any] | None:
+    """The DepChain advisory a group stands for.
+
+    Preference: a direct id match (the group's own ids against the advisory's
+    OSV id or CVE), then any alias overlap; within each, advisories not yet
+    matched by another group come first.
+    """
+    def direct(d):
+        return bool((group_ids | ids) & set(d.get("primary") or d["ids"]))
+    for test in (direct, lambda d: bool(ids & set(d["ids"]))):
+        free = [d for d in pool if test(d) and id(d) not in taken]
+        if free:
+            return free[0]
+        used = [d for d in pool if test(d)]
+        if used:
+            return used[0]
+    return None
+
+
 def compare(baseline: list[dict[str, Any]], depchain: list[dict[str, Any]]) -> dict[str, Any]:
     """Match OSV-Scanner groups with DepChain advisories by package and alias.
 
@@ -214,12 +234,13 @@ def compare(baseline: list[dict[str, Any]], depchain: list[dict[str, Any]]) -> d
             stdlib += 1
             continue
         ids = set(b["aliases"])
-        candidates = by_pkg.get((b["name"], _version(b["version"])), [])
-        hit = next((d for d in candidates if ids & set(d["ids"])), None)
-        if hit is None:
-            hit = next((d for d in by_name.get(b["name"], []) if ids & set(d["ids"])), None)
+        hit = None
+        for pool, mismatch in ((by_pkg.get((b["name"], _version(b["version"])), []), False),
+                               (by_name.get(b["name"], []), True)):
+            hit = _best_match(ids, set(b["ids"]), pool, matched_depchain)
             if hit is not None:
-                version_mismatch += 1
+                version_mismatch += mismatch
+                break
         if hit is None:
             only_baseline.append(b)
             continue
@@ -284,7 +305,12 @@ def depchain_advisories(db: Session, scan_id: int) -> list[dict[str, Any]]:
             "name": name, "version": version, "advisory_key": cve_id or osv_id,
             "ids": set(), "kind": vuln_match.KIND_VULNERABILITY, "final_score": None,
         })
-        entry["ids"].update({osv_id, cve_id} | vuln_match.linked_ids(source))
+        # Aliases only: "related" names a *different* advisory, and matching on it
+        # pairs an OSV-Scanner group with the wrong DepChain advisory.
+        aliases = {a for a in (source or {}).get("aliases") or [] if isinstance(a, str)} \
+            if isinstance(source, dict) else set()
+        entry["ids"].update({osv_id, cve_id} | aliases)
+        entry["primary"] = entry.get("primary", set()) | {osv_id, cve_id}
         entry["ids"].discard(None)
         if kinds[(dv, osv_id)] != vuln_match.KIND_VULNERABILITY:
             entry["kind"] = kinds[(dv, osv_id)]
