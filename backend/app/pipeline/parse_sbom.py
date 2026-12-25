@@ -106,6 +106,9 @@ def parse_purl(purl: str | None) -> tuple[str, str, str] | None:
     if not purl or not purl.startswith("pkg:"):
         return None
     remainder = purl[len("pkg:") :]
+    # Subpath (#...) and qualifiers (?type=jar...) are not part of the name or
+    # the version; Syft adds them to Maven purls.
+    remainder = remainder.split("#", 1)[0].split("?", 1)[0]
     # rfind: a purl version may contain '@' once percent-decoded, but in the
     # encoded form only the separator is literal.
     at = remainder.rfind("@")
@@ -120,11 +123,17 @@ def parse_purl(purl: str | None) -> tuple[str, str, str] | None:
     name = remainder[slash + 1 :]
     if not ecosystem or not name:
         return None
-    return unquote(ecosystem), unquote(name), unquote(version)
+    name = unquote(name)
+    if ecosystem == "maven" and "/" in name:
+        # OSV names Maven packages "groupId:artifactId".
+        group, _, artifact = name.rpartition("/")
+        name = f"{group}:{artifact}"
+    return unquote(ecosystem), name, unquote(version)
 
 
 def purl_without_version(purl: str) -> str:
     """``pkg:golang/x/y@v1`` -> ``pkg:golang/x/y``, for ``dependencies.purl_base``."""
+    purl = purl.split("#", 1)[0].split("?", 1)[0]
     at = purl.rfind("@")
     return purl if at == -1 else purl[:at]
 

@@ -73,7 +73,7 @@ from app.db.models import (
     ReleaseDependency,
     Scan,
 )
-from app.pipeline import cargo_graph, fetch, go_graph
+from app.pipeline import cargo_graph, fetch, go_graph, gradle_graph
 
 logger = logging.getLogger(__name__)
 
@@ -128,7 +128,7 @@ def default_zones_path() -> Path:
 
 
 # Zone taxonomies of clients other than Geth, by client slug.
-CLIENT_ZONES_FILES = {"agave": "agave_zones.json"}
+CLIENT_ZONES_FILES = {"agave": "agave_zones.json", "besu": "besu_zones.json"}
 
 
 def zones_file_name_for(client_slug: str | None) -> str:
@@ -142,6 +142,14 @@ def zones_path_for(client_slug: str | None) -> Path:
 
 def is_cargo_client(client: Any) -> bool:
     return getattr(client, "dependency_manager", None) == cargo_graph.CARGO_DEPENDENCY_MANAGER
+
+
+def is_gradle_client(client: Any) -> bool:
+    return getattr(client, "dependency_manager", None) == "gradle"
+
+
+def is_go_client(client: Any) -> bool:
+    return getattr(client, "dependency_manager", None) == "go_modules"
 
 
 # --- taxonomy --------------------------------------------------------------
@@ -498,6 +506,31 @@ def graph_from_cargo_lock(lock: cargo_graph.CargoLock) -> GoGraph:
             graph.main_relative[key] = package.name
         else:
             graph.dependency_modules[key] = package.version
+    return graph
+
+
+def graph_from_gradle(modules: list[gradle_graph.GradleModule]) -> GoGraph:
+    """The same graph shape as Go's, built from Gradle's module declarations.
+
+    Modules are first-party nodes (key: Gradle path, relative path for zone
+    patterns); each declared library is a node keyed ``group:artifact``,
+    which is the package name DepChain stores for Maven dependencies.
+    """
+    graph = GoGraph(main_module=gradle_graph.ROOT_PROJECT, packages={}, main_relative={})
+    for module in modules:
+        graph.packages[module.path] = GoPackage(
+            import_path=module.path,
+            imports=tuple(module.projects + module.libraries),
+            module_path=None, module_version=None, is_main=True,
+        )
+        graph.main_relative[module.path] = module.relative
+        for library in module.libraries:
+            if library not in graph.packages:
+                graph.packages[library] = GoPackage(
+                    import_path=library, imports=(), module_path=library,
+                    module_version=None, is_main=False,
+                )
+                graph.dependency_modules[library] = ""
     return graph
 
 
@@ -942,6 +975,7 @@ def assign_structure(
     zones_file: ZonesFile | None = None,
     metadata: go_graph.GoMetadata | None = None,
     cargo_lock_text: str | None = None,
+    gradle_files: dict[str, str] | None = None,
 ) -> StructureResult | None:
     """Compute and store structural exposure for one scan.
 
@@ -991,6 +1025,41 @@ def assign_structure(
     except StructureError as exc:
         _record_state(db, scan, STATUS_FAILED, failure_reason=str(exc))
         return None
+
+    if is_gradle_client(client):
+        try:
+            if gradle_files is None:
+                if docker_client is None:
+                    docker_client = fetch._docker_client()
+                if volume is None:
+                    volume = fetch.output_volume_name(scan_id)
+                gradle_files = gradle_graph.read_project(docker_client, volume, fetch.FETCH_IMAGE)
+            modules, gradle_warnings = gradle_graph.parse_project(gradle_files)
+            graph = graph_from_gradle(modules)
+        except gradle_graph.GradleGraphError as exc:
+            _record_state(db, scan, STATUS_FAILED, failure_reason=str(exc))
+            return None
+        except Exception as exc:  # noqa: BLE001 - never leave the phase 'running'
+            logger.exception("Unhandled error reading Gradle files for scan %s", scan_id)
+            _record_state(db, scan, STATUS_FAILED,
+                          failure_reason=f"structure analysis failed: {exc}")
+            return None
+        computation = compute_structure(graph, zones)
+        computation.warnings.extend(gradle_warnings)
+        computation.warnings.append(
+            "Java graph comes from build.gradle declarations: only directly declared "
+            "runtime libraries get a role; libraries that arrive transitively keep "
+            "the unknown context"
+        )
+        try:
+            return _persist(db, scan, zones_file=zones, graph=graph,
+                            computation=computation, graph_source="gradle")
+        except Exception as exc:  # noqa: BLE001
+            db.rollback()
+            logger.exception("Could not store structural assignments for scan %s", scan_id)
+            _record_state(db, scan, STATUS_FAILED,
+                          failure_reason=f"could not store structural assignments: {exc}")
+            return None
 
     if cargo:
         try:
@@ -1119,6 +1188,9 @@ def _persist(
         if graph_source == "cargo-lock":
             if ecosystem == cargo_graph.CARGO_ECOSYSTEM:
                 golang_id_by_name[cargo_graph.package_key(package_name, version)] = dependency_version_id
+        elif graph_source == "gradle":
+            if ecosystem == "maven":
+                golang_id_by_name[package_name] = dependency_version_id
         elif ecosystem == GO_ECOSYSTEM:
             golang_id_by_name[package_name] = dependency_version_id
 

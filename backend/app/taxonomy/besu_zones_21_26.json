@@ -1,0 +1,113 @@
+{
+  "layout": "besu-21-26",
+  "source_release": "Besu 21.10.0 and 26.12.1 (modules read from settings.gradle)",
+  "description": "Architectural zones of Besu's Gradle modules. Patterns are globs over module paths. Test and tool modules fall under cli_tooling, like Geth's.",
+  "hub_packages": [
+    "besu",
+    "app"
+  ],
+  "zones": [
+    {
+      "id": "consensus-engine",
+      "role": "consensus",
+      "rationale": "Block validation and state transition: the consensus protocols (Clique, IBFT, QBFT, merge), the core protocol and world state (ethereum/core), the EVM, block creation and the eth protocol's chain sync.",
+      "patterns": [
+        "consensus",
+        "consensus/*",
+        "ethereum/core",
+        "ethereum/core/*",
+        "evm",
+        "ethereum/blockcreation",
+        "ethereum/blockcreation/*",
+        "ethereum/eth",
+        "ethereum/eth/*"
+      ]
+    },
+    {
+      "id": "p2p-network",
+      "role": "p2p_networking",
+      "rationale": "Peer-to-peer transport: devp2p discovery and RLPx (ethereum/p2p), NAT traversal, and the RLP wire encoding.",
+      "patterns": [
+        "ethereum/p2p",
+        "ethereum/p2p/*",
+        "nat",
+        "ethereum/rlp"
+      ]
+    },
+    {
+      "id": "rpc-surface",
+      "role": "rpc_surface",
+      "rationale": "External interfaces: JSON-RPC, GraphQL and WebSocket APIs (ethereum/api), stratum mining, ethstats reporting.",
+      "patterns": [
+        "ethereum/api",
+        "ethereum/api/*",
+        "ethereum/stratum",
+        "ethereum/ethstats"
+      ]
+    },
+    {
+      "id": "storage",
+      "role": "storage",
+      "rationale": "Persistent state: the key-value store services, the RocksDB plugin and metrics, and the Merkle Patricia trie.",
+      "patterns": [
+        "services/kvstore",
+        "services/kvstore/*",
+        "plugins/rocksdb",
+        "metrics/rocksdb",
+        "ethereum/trie"
+      ]
+    },
+    {
+      "id": "cryptography",
+      "role": "cryptography",
+      "rationale": "Signatures, hashing and key handling (crypto), PKI and the privacy enclave client.",
+      "patterns": [
+        "crypto",
+        "crypto/*",
+        "pki",
+        "enclave"
+      ]
+    },
+    {
+      "id": "cli-tooling",
+      "role": "cli_tooling",
+      "rationale": "Command-line entry points (besu, app, evmtool) and the test and tooling modules shipped in the repository.",
+      "patterns": [
+        "besu",
+        "app",
+        "ethereum/evmtool",
+        "acceptance-tests",
+        "acceptance-tests/*",
+        "container-tests",
+        "container-tests/*",
+        "testutil",
+        "testfuzz",
+        "errorprone-checks",
+        "ethereum/referencetests",
+        "ethereum/retesteth",
+        "ethereum/mock-p2p",
+        "privacy-contracts"
+      ]
+    },
+    {
+      "id": "auxiliary",
+      "role": "other",
+      "rationale": "Shared utilities and plugin interfaces that belong to no single subsystem: config, datatypes, metrics, permissioning, pipelines and tasks, util, plugin API and platform.",
+      "patterns": [
+        "config",
+        "datatypes",
+        "metrics/core",
+        "metrics/plugin-api",
+        "ethereum/permissioning",
+        "ethereum/permissioning/*",
+        "services/pipeline",
+        "services/tasks",
+        "util",
+        "plugin-api",
+        "plugin-api/*",
+        "platform",
+        "plugins/health"
+      ]
+    }
+  ]
+}

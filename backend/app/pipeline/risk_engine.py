@@ -304,15 +304,25 @@ def _load_hub_free_exposures(scan: Any) -> dict[int, list[tuple[str, float]]]:
     return dict(result)
 
 
-def _is_cargo_scan(scan_id: int) -> bool:
-    """True when the scan's client is a Rust (Cargo) client."""
+def _client_of(scan_id: int) -> Any:
     db = SessionLocal()
     try:
         scan = db.get(Scan, scan_id)
         release = db.get(Release, scan.release_id) if scan is not None else None
-        return structure.is_cargo_client(getattr(release, "client", None))
+        client = getattr(release, "client", None)
+        return {"dependency_manager": getattr(client, "dependency_manager", None)}
     finally:
         db.close()
+
+
+def _is_go_scan(scan_id: int) -> bool:
+    """True when the scan's client is a Go client (package-level variant applies)."""
+    return _client_of(scan_id)["dependency_manager"] == "go_modules"
+
+
+def _is_cargo_scan(scan_id: int) -> bool:
+    """True when the scan's client is a Rust (Cargo) client."""
+    return _client_of(scan_id)["dependency_manager"] == "cargo"
 
 
 def assign_risk(
@@ -347,9 +357,9 @@ def assign_risk(
                 "Scan %s: could not parse injected go-list graph (%s); all "
                 "findings marked unavailable", scan_id, graph_error
             )
-    elif _is_cargo_scan(scan_id):
-        # The package-level variant needs Go's package graph; a Rust client
-        # has none, so its findings are scored with the main formula only.
+    elif not _is_go_scan(scan_id):
+        # The package-level variant needs Go's package graph; Rust and Java
+        # clients have none, so their findings use the main formula only.
         graph_error = (
             "package-level applicability is only available for Go clients; "
             "this client's findings are scored with the main formula only"

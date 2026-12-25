@@ -1,0 +1,6 @@
+dependencies {
+  implementation project(':ethereum:core')
+  implementation 'io.netty:netty-handler'
+  runtimeOnly("org.apache.logging.log4j:log4j-core")
+  // implementation 'commented:out'
+}

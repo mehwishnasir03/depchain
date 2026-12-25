@@ -1,0 +1,7 @@
+// Synthetic, Besu-shaped multi-project build for tests.
+rootProject.name = 'besu'
+include 'besu'
+include 'ethereum:core'
+include 'ethereum:p2p', 'ethereum:api'
+include(':services:kvstore')
+include 'acceptance-tests:dsl' // test module

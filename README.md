@@ -17,7 +17,7 @@ Team: Mehwish Naz (lead), Bushra Laraib, Altaf Younis. Department of Cyber Secur
 | Risk score v1 (`depchain-risk-v1`, tag `formula-v1-frozen`) | Built, with a package-level variant |
 | Reachability cross-check with govulncheck | Built: offline database, no-network sandbox (`POST /scans/{id}/reachability?pattern=./...`) |
 | Solana Agave (Rust) | Built: SBOM and crate graph from the root `Cargo.lock`, Agave role zones (`backend/app/taxonomy/agave_zones.json`), OSV matching and risk score. Live results: v4.5.0 has 943 third-party crates and 30 advisories (12 real vulnerabilities, 18 RustSec warnings); upgrading from v2.0.24 cuts real vulnerabilities from 49 to 12. Method and limits: `docs/agave.md` |
-| Hyperledger Besu (Java) | Release discovery only |
+| Hyperledger Besu (Java) | Built: SBOM from the official release image's jars, roles from Gradle module declarations, Maven OSV matching, Log4j backtest script. Method and limits: `docs/besu.md`. Live scan pending |
 | Upgrade advisor: compare two releases (`GET /scans/{a}/compare/{b}`) | Built |
 | Historical CVE backtest, AUC / precision@k evaluation | Planned |
 | Web dashboard | Planned (REST API + Swagger exist) |
@@ -34,7 +34,7 @@ Team: Mehwish Naz (lead), Bushra Laraib, Altaf Younis. Department of Cyber Secur
 | govulncheck (Go's official reachability tool), Geth v1.10.26, `./cmd/geth` | Third-party libraries: 52 advisories, of which 3 have a vulnerable function actually called (2 in `golang-jwt/jwt/v4`, 1 in `golang.org/x/text`), 1 is imported but not called, 48 are never imported. Go standard-library advisories are reported separately (`source=stdlib`): they depend on the Go version that builds the code (here the sandbox's Go 1.25.0), not on Geth's dependencies. The whole-repository run (`./...`) was not completed: it needs more memory than our 7.5 GB test laptop has. |
 | Example false alarm | 22 advisories in `golang.org/x/crypto/ssh` (CVSS up to 10.0), reached only by the side tool `cmd/puppeth`; none reachable from the main Geth binary |
 | Geth's own packages mapped to role zones | 152 of 179 (84.9%) |
-| Automated tests | 459 passing, 3 skipped |
+| Automated tests | 474 passing, 3 skipped |
 
 Role weights in the score are documented assumptions, not measured values, and
 the score has not yet been validated against historical incidents.
@@ -56,7 +56,7 @@ Open the dashboard at <http://localhost:8000/dashboard/> and the API docs at <ht
 docker compose exec backend python -m pytest -q
 ```
 
-Expected: `459 passed, 3 skipped`.
+Expected: `474 passed, 3 skipped`.
 
 ## Sandbox images (build once)
 

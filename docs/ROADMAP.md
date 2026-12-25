@@ -23,10 +23,10 @@ Innovation Competition entry is selected.
 | 3 | Upgrade advisor: `GET /scans/{a}/compare/{b}` | Operators' "should I upgrade?" question | Done (M2) |
 | 4 | govulncheck reachability: offline database, no-network sandbox, real JSON parsing | Strongest evidence should run | Done (M3): Geth v1.10.26 `./cmd/geth`, 3 of 52 library advisories called |
 | 5a | Solana Agave (Rust, Cargo.lock) scanning | Multi-client comparison | Done (M4): v2.0.24 and v4.5.0 scanned and compared |
-| 5b | Hyperledger Besu (Java, Gradle) scanning | Multi-client comparison; Log4j case | Planned |
+| 5b | Hyperledger Besu (Java, Gradle) scanning | Multi-client comparison; Log4j case | Built (M7); live scan pending |
 | 6 | AI role classifier, checked against the hand-made Geth zones | Role zones for new clients without hand-writing | Planned |
 | 7a | Validation against govulncheck ground truth and comparison with OSV-Scanner (`docs/validation.md`) | Shows what DepChain adds over a flat scanner, and that it misses nothing | Done (M5): identical coverage to OSV-Scanner on Geth and Agave; ranking test inconclusive (2 called advisories) |
-| 7b | Backtest on past incidents (Log4j on Besu) | Shows the score would have flagged real incidents | Planned (needs Besu) |
+| 7b | Backtest on past incidents (Log4j on Besu) | Shows the score would have flagged real incidents | Script built (M7); run pending |
 | 8 | Web dashboard (`/dashboard/`) | Visual access to results for the demo and for users | Built (M6) |
 | 9 | Suspicious-release warning (dependency changes between releases) | Supply-chain attacks before a CVE exists | Stretch |
 | 10 | Network impact: score x share of the network running the client | Blockchain-specific | Stretch |

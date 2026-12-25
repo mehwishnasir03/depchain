@@ -26,7 +26,7 @@ from typing import Any
 from sqlalchemy.orm import Session
 
 from app.db.models import Dependency, DependencyVersion, ReleaseDependency, Sbom, Scan
-from app.pipeline import cargo_graph, go_graph, parse_sbom
+from app.pipeline import cargo_graph, go_graph, java_dist, parse_sbom
 from app.pipeline.fetch import (
     FETCH_IMAGE,
     STATUS_FAILED,
@@ -247,6 +247,15 @@ def generate_sbom(
     if release.client.dependency_manager == cargo_graph.CARGO_DEPENDENCY_MANAGER:
         return _generate_cargo_sbom(db, scan, docker_client, volume, repo_url, version_tag)
 
+    # Java (Gradle) clients: Syft catalogues the runtime jars of the official
+    # release image, copied to /src/lib, instead of the source tree.
+    java = release.client.dependency_manager == java_dist.GRADLE_DEPENDENCY_MANAGER
+    is_go = release.client.dependency_manager == "go_modules"
+    client_slug = release.client.slug
+    scan_target = (f"{SOURCE_MOUNT_PATH}/{java_dist.LIB_DIR_IN_VOLUME}" if java
+                   else f"{SOURCE_MOUNT_PATH}/{REPO_SUBDIR}")
+    java_state: dict[str, Any] | None = None
+
     _record_state(
         db,
         scan,
@@ -293,6 +302,16 @@ def generate_sbom(
         )
         return None, None
 
+    if java:
+        try:
+            java_state = java_dist.copy_runtime_jars(
+                docker_client, client_slug, version_tag, volume, FETCH_IMAGE
+            )
+        except Exception as exc:  # noqa: BLE001 - JavaDistError and docker errors
+            _record_state(db, scan, SBOM_STATUS_FAILED,
+                          failure_reason=f"could not get the release's runtime jars: {exc}")
+            return None, None
+
     _remove_stale_container(docker_client, name)
 
     source_module = _repo_module_name(repo_url)
@@ -301,7 +320,7 @@ def generate_sbom(
         container = docker_client.containers.run(
             SBOM_IMAGE,
             command=[
-                f"{SOURCE_MOUNT_PATH}/{REPO_SUBDIR}",
+                scan_target,
                 "--source-name",
                 source_module or version_tag,
                 "--source-version",
@@ -465,9 +484,17 @@ def generate_sbom(
     db.commit()
 
     exclude = _self_module_names(repo_url)
+    parse_document = document
+    first_party_jars = 0
+    if java:
+        kept = [c for c in document.get("components") or []
+                if not java_dist.is_first_party(str(c.get("name") or ""), str(c.get("version") or ""),
+                                                version_tag)]
+        first_party_jars = len(document.get("components") or []) - len(kept)
+        parse_document = {**document, "components": kept}
     try:
         result = parse_sbom.parse_sbom(
-            db, scan_id, document, exclude_purl_names=exclude
+            db, scan_id, parse_document, exclude_purl_names=exclude
         )
     except parse_sbom.SbomParseError as exc:
         _record_state(
@@ -484,9 +511,12 @@ def generate_sbom(
     # depth=-1. Go projects can be resolved properly from their module graph;
     # if that fails the SBOM is still valid and stays succeeded, it just keeps
     # the unknown-depth annotation.
-    go_state, go_warnings = _resolve_go_graph(
-        db, scan, volume, repo_url, version_tag
-    )
+    if is_go:
+        go_state, go_warnings = _resolve_go_graph(
+            db, scan, volume, repo_url, version_tag
+        )
+    else:
+        go_state, go_warnings = None, []
 
     warnings = list(result.warnings)
     graph_available = result.graph_available
@@ -514,6 +544,8 @@ def generate_sbom(
         parse=result.as_dict(),
         go_graph=go_state,
         warnings=warnings,
+        **({"java_dist": {**java_state, "first_party_jars_excluded": first_party_jars}}
+           if java_state else {}),
     )
     logger.info(
         "Scan %s: SBOM %s stored (%s, %d components); %d dependencies, "
