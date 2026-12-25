@@ -17,6 +17,7 @@ from app.db.models import (
     RiskScore,
     Vulnerability,
 )
+from app.pipeline import vuln_match
 
 
 def scored_findings(db: Session, scan_id: int, with_source: bool = False) -> list[dict[str, Any]]:
@@ -62,7 +63,7 @@ def scored_findings(db: Session, scan_id: int, with_source: bool = False) -> lis
             "version": version,
             "ecosystem": eco,
             "osv_id": osv_id,
-            "advisory_key": cve_id or osv_id,
+            "advisory_key": vuln_match.advisory_key(cve_id, osv_id, source_json),
             "summary": summary,
             "cvss_score": cvss,
             "severity_label": severity_label,

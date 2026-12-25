@@ -203,3 +203,14 @@ def test_a_group_pairs_with_its_own_advisory_not_one_that_merely_overlaps():
             _b("github.com/a/x", "1.0.0", ["CVE-1", "GO-A"])]
     r = baseline.compare(base, [x, y])
     assert r["overlap"]["both"] == 2 and r["overlap"]["only_depchain"] == 0
+
+
+def test_alias_records_without_a_cve_count_as_one_advisory():
+    from app.pipeline import vuln_match
+    go = vuln_match.advisory_key(None, "GO-2023-2101", {"aliases": ["GHSA-pffg-92cg-xf5c"]})
+    ghsa = vuln_match.advisory_key(None, "GHSA-pffg-92cg-xf5c", {"aliases": []})
+    assert go == ghsa == "GHSA-pffg-92cg-xf5c"
+    assert vuln_match.advisory_key("CVE-1", "GO-1", {"aliases": ["GHSA-1"]}) == "CVE-1"
+    assert vuln_match.advisory_key(None, "RUSTSEC-1", None) == "RUSTSEC-1"
+    # A CVE among the aliases never becomes the key by this rule (cve_id carries it).
+    assert vuln_match.advisory_key(None, "GO-9", {"aliases": ["CVE-9"]}) == "GO-9"

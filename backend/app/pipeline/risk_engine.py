@@ -258,7 +258,7 @@ def _load_findings_with_vulns(
                 "ecosystem": ecosystem,
                 "osv_id": osv_id,
                 "cve_id": cve_id,
-                "advisory_key": cve_id or osv_id,
+                "advisory_key": vuln_match.advisory_key(cve_id, osv_id, source_json),
                 "summary": summary,
                 "cvss_score": cvss_score,
                 "severity_label": severity_label,

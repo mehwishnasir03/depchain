@@ -300,9 +300,9 @@ def depchain_advisories(db: Session, scan_id: int) -> list[dict[str, Any]]:
     kinds = vuln_match.effective_kinds([(dv, osv, src) for dv, _n, _v, osv, _c, src, _s in rows])
     merged: dict[tuple[int, str], dict[str, Any]] = {}
     for dv, name, version, osv_id, cve_id, source, score in rows:
-        key = (dv, cve_id or osv_id)
+        key = (dv, vuln_match.advisory_key(cve_id, osv_id, source))
         entry = merged.setdefault(key, {
-            "name": name, "version": version, "advisory_key": cve_id or osv_id,
+            "name": name, "version": version, "advisory_key": key[1],
             "ids": set(), "kind": vuln_match.KIND_VULNERABILITY, "final_score": None,
         })
         # Aliases only: "related" names a *different* advisory, and matching on it

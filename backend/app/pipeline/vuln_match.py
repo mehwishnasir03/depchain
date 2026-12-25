@@ -125,9 +125,22 @@ def _text_label(record: dict) -> str | None:
     return None
 
 
-def advisory_key(cve_id: str | None, osv_id: str) -> str:
-    """The identity an advisory is counted under: its CVE, else its OSV id."""
-    return cve_id or osv_id
+def advisory_key(cve_id: str | None, osv_id: str, source_json: Any = None) -> str:
+    """The identity an advisory is counted under.
+
+    Its CVE when it has one. Otherwise the smallest of its own id and its
+    aliases, so that a GO-, RUSTSEC- or GHSA- record and its alias without a
+    CVE (for example GO-2023-2101 and GHSA-pffg-92cg-xf5c) count as ONE
+    advisory, as OSV-Scanner groups them. One record naming the other is
+    enough: GHSA ids sort before GO- and RUSTSEC- ids.
+    """
+    if cve_id:
+        return cve_id
+    ids = {osv_id}
+    if isinstance(source_json, dict):
+        ids.update(a for a in source_json.get("aliases") or []
+                   if isinstance(a, str) and a and not a.upper().startswith("CVE-"))
+    return min(ids)
 
 
 # RustSec marks advisories that are not vulnerabilities as "informational":
@@ -791,7 +804,8 @@ def _persist(
         {
             (
                 dv_id,
-                advisory_key(vuln_by_pk[vuln_id].cve_id, vuln_by_pk[vuln_id].osv_id),
+                advisory_key(vuln_by_pk[vuln_id].cve_id, vuln_by_pk[vuln_id].osv_id,
+                             vuln_by_pk[vuln_id].source_json),
             )
             for dv_id, vuln_id in wanted
         }
