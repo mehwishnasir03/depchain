@@ -53,7 +53,7 @@ each other for the same crate version. The score formula is unchanged.
 |---|---|
 | Agave's own workspace crates | 128 |
 | Third-party crates (root `Cargo.lock`) | 943, of which 290 used directly |
-| Findings / distinct advisories | 34 / 31 |
+| Findings / distinct advisories | 34 / 30 |
 | Known exploited (KEV) | 0 |
 | Findings with a CVSS score | 4 |
 | Findings with no severity at all | 25 |
@@ -66,16 +66,18 @@ hand. The exact split per kind is recorded by the scan.
 
 ## Upgrade comparison: v2.0.24 -> v4.5.0
 
+(Counted after the fix that merges alias ids without a CVE; see `docs/validation.md`.)
+
 Advisories per kind, from `GET /scans/{id}/findings` (`advisories_by_kind`):
 
 | Kind | v2.0.24 (Jan 2025) | v4.5.0 (Dec 2026) |
 |---|---|---|
-| Real vulnerabilities | 50 | 12 |
+| Real vulnerabilities | 49 | 12 |
 | Unmaintained crates | 23 | 11 |
-| Unsound code | 27 | 8 |
+| Unsound code | 21 | 7 |
 
 The upgrade advisor (`GET /scans/9/compare/8`) compares *scored* advisories
-only: 39 removed (2 scored 7.0 or higher), 1 added (none high), 5 remain.
+only: 34 removed (2 scored 7.0 or higher), 1 added (none high), 4 remain.
 None were known exploited (KEV) in either release. Advisories with no
 published severity are not in that comparison; they are counted in the table
 above and listed for manual review.

@@ -60,27 +60,27 @@ Build the sandbox once (slow the first time, it compiles OSV-Scanner):
 | | Geth v1.10.26 (scan 7) | Agave v4.5.0 (scan 8) |
 |---|---|---|
 | OSV-Scanner advisories (aliases merged) | 90 | 30 |
-| DepChain advisories | 94 | 31 |
+| DepChain advisories | 90 | 30 |
 | Found by both | **90** | **30** |
 | Only OSV-Scanner (DepChain misses) | **0** | **0** |
-| Only DepChain | 5 | 1 |
+| Only DepChain | **0** | **0** |
 | OSV-Scanner advisories with no severity | 37 of 90 | 26 of 30 |
-| DepChain advisories with a score | 89 of 94 | 6 of 31 |
 
-* **Coverage:** DepChain finds every advisory OSV-Scanner finds, for both
-  clients. A first comparison showed 6 Geth advisories only in OSV-Scanner;
-  all were published after DepChain's vulnerability step had run (November).
-  After re-running that step the gap was 0. Lesson: vulnerability data must be
-  refreshed before results are reported.
-* **Only DepChain (5 for Geth):** still to be explained one by one (for example
-  `CVE-2023-44487` in `golang.org/x/net`). Until then they are not claimed as an
-  advantage.
-* **Severity:** for Geth, DepChain has a score for 89 of 94 advisories, because
-  it reads severity from each advisory's aliases (GHSA, CVE); OSV-Scanner's
-  groups carry none for 37 of 90. For Agave most advisories have no severity in
-  any source; DepChain separates them into 12 real vulnerabilities and 19
-  RustSec warnings (the warning flag is inside OSV's records, which OSV-Scanner
-  passes through).
+* **Coverage is identical** for both clients: same advisories, none missed.
+* How we got there, recorded honestly: the first comparison showed 6 Geth
+  advisories only in OSV-Scanner (published after DepChain's November
+  vulnerability step; 0 after a refresh) and 6 only in DepChain. Those 6 were
+  two DepChain faults the comparison exposed: the comparison paired advisories
+  through "related" ids (fixed), and DepChain counted an advisory with no CVE
+  twice when two databases give it different ids, for example `GO-2023-2101`
+  and `GHSA-pffg-92cg-xf5c` (fixed: such aliases now count once). Before the
+  fix DepChain reported 94 Geth and 31 Agave advisories; the correct numbers
+  are 90 and 30.
+* **Severity:** for Geth DepChain has a score for almost every advisory,
+  because it reads severity from each advisory's aliases (GHSA, CVE);
+  OSV-Scanner's groups carry none for 37 of 90. For Agave most advisories have
+  no severity in any source; DepChain separates them into 12 real
+  vulnerabilities and 18 RustSec warnings.
 
 ### Ranking against govulncheck (Geth v1.10.26, `./cmd/geth`)
 

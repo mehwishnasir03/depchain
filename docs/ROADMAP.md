@@ -25,7 +25,7 @@ Innovation Competition entry is selected.
 | 5a | Solana Agave (Rust, Cargo.lock) scanning | Multi-client comparison | Done (M4): v2.0.24 and v4.5.0 scanned and compared |
 | 5b | Hyperledger Besu (Java, Gradle) scanning | Multi-client comparison; Log4j case | Planned |
 | 6 | AI role classifier, checked against the hand-made Geth zones | Role zones for new clients without hand-writing | Planned |
-| 7a | Validation against govulncheck ground truth and comparison with OSV-Scanner (`docs/validation.md`) | Shows what DepChain adds over a flat scanner, and that it misses nothing | Built (M5); live numbers pending |
+| 7a | Validation against govulncheck ground truth and comparison with OSV-Scanner (`docs/validation.md`) | Shows what DepChain adds over a flat scanner, and that it misses nothing | Done (M5): identical coverage to OSV-Scanner on Geth and Agave; ranking test inconclusive (2 called advisories) |
 | 7b | Backtest on past incidents (Log4j on Besu) | Shows the score would have flagged real incidents | Planned (needs Besu) |
 | 8 | Web dashboard | Visual access to results | Planned |
 | 9 | Suspicious-release warning (dependency changes between releases) | Supply-chain attacks before a CVE exists | Stretch |

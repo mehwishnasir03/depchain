@@ -16,7 +16,7 @@ Team: Mehwish Naz (lead), Bushra Laraib, Altaf Younis. Department of Cyber Secur
 | Role zones and exposure | Done for Geth (three version layouts) |
 | Risk score v1 (`depchain-risk-v1`, tag `formula-v1-frozen`) | Built, with a package-level variant |
 | Reachability cross-check with govulncheck | Built: offline database, no-network sandbox (`POST /scans/{id}/reachability?pattern=./...`) |
-| Solana Agave (Rust) | Built: SBOM and crate graph from the root `Cargo.lock`, Agave role zones (`backend/app/taxonomy/agave_zones.json`), OSV matching and risk score. Live results: v4.5.0 has 943 third-party crates and 31 advisories (12 real vulnerabilities, 19 RustSec warnings); upgrading from v2.0.24 cuts real vulnerabilities from 50 to 12. Method and limits: `docs/agave.md` |
+| Solana Agave (Rust) | Built: SBOM and crate graph from the root `Cargo.lock`, Agave role zones (`backend/app/taxonomy/agave_zones.json`), OSV matching and risk score. Live results: v4.5.0 has 943 third-party crates and 30 advisories (12 real vulnerabilities, 18 RustSec warnings); upgrading from v2.0.24 cuts real vulnerabilities from 49 to 12. Method and limits: `docs/agave.md` |
 | Hyperledger Besu (Java) | Release discovery only |
 | Upgrade advisor: compare two releases (`GET /scans/{a}/compare/{b}`) | Built |
 | Historical CVE backtest, AUC / precision@k evaluation | Planned |
