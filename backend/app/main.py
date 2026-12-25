@@ -1,6 +1,7 @@
 from fastapi import FastAPI
+from fastapi.staticfiles import StaticFiles
 
-from app.api import clients, compare, explanations, releases, scans, validation
+from app.api import clients, compare, dashboard, explanations, releases, scans, validation
 
 app = FastAPI(title="DepChain")
 
@@ -10,6 +11,8 @@ app.include_router(scans.router)
 app.include_router(explanations.router)
 app.include_router(compare.router)
 app.include_router(validation.router)
+app.include_router(dashboard.router)
+app.mount("/dashboard", StaticFiles(directory=dashboard.STATIC_DIR, html=True), name="dashboard")
 
 
 @app.get("/health")

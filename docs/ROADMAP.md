@@ -27,7 +27,7 @@ Innovation Competition entry is selected.
 | 6 | AI role classifier, checked against the hand-made Geth zones | Role zones for new clients without hand-writing | Planned |
 | 7a | Validation against govulncheck ground truth and comparison with OSV-Scanner (`docs/validation.md`) | Shows what DepChain adds over a flat scanner, and that it misses nothing | Done (M5): identical coverage to OSV-Scanner on Geth and Agave; ranking test inconclusive (2 called advisories) |
 | 7b | Backtest on past incidents (Log4j on Besu) | Shows the score would have flagged real incidents | Planned (needs Besu) |
-| 8 | Web dashboard | Visual access to results | Planned |
+| 8 | Web dashboard (`/dashboard/`) | Visual access to results for the demo and for users | Built (M6) |
 | 9 | Suspicious-release warning (dependency changes between releases) | Supply-chain attacks before a CVE exists | Stretch |
 | 10 | Network impact: score x share of the network running the client | Blockchain-specific | Stretch |
 | 11 | Redis cache (Huawei DCS) and Huawei Cloud deployment (ECS, RDS, MaaS) | Only if the Huawei entry is selected | On hold |

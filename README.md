@@ -34,7 +34,7 @@ Team: Mehwish Naz (lead), Bushra Laraib, Altaf Younis. Department of Cyber Secur
 | govulncheck (Go's official reachability tool), Geth v1.10.26, `./cmd/geth` | Third-party libraries: 52 advisories, of which 3 have a vulnerable function actually called (2 in `golang-jwt/jwt/v4`, 1 in `golang.org/x/text`), 1 is imported but not called, 48 are never imported. Go standard-library advisories are reported separately (`source=stdlib`): they depend on the Go version that builds the code (here the sandbox's Go 1.25.0), not on Geth's dependencies. The whole-repository run (`./...`) was not completed: it needs more memory than our 7.5 GB test laptop has. |
 | Example false alarm | 22 advisories in `golang.org/x/crypto/ssh` (CVSS up to 10.0), reached only by the side tool `cmd/puppeth`; none reachable from the main Geth binary |
 | Geth's own packages mapped to role zones | 152 of 179 (84.9%) |
-| Automated tests | 456 passing, 3 skipped |
+| Automated tests | 459 passing, 3 skipped |
 
 Role weights in the score are documented assumptions, not measured values, and
 the score has not yet been validated against historical incidents.
@@ -48,7 +48,7 @@ docker compose ps             # db and backend should be running
 curl http://localhost:8000/health
 ```
 
-Open the API docs at <http://localhost:8000/docs>.
+Open the dashboard at <http://localhost:8000/dashboard/> and the API docs at <http://localhost:8000/docs>.
 
 ## Run the tests
 
@@ -56,7 +56,7 @@ Open the API docs at <http://localhost:8000/docs>.
 docker compose exec backend python -m pytest -q
 ```
 
-Expected: `456 passed, 3 skipped`.
+Expected: `459 passed, 3 skipped`.
 
 ## Sandbox images (build once)
 
@@ -67,6 +67,19 @@ docker build -t depchain-gomod:latest scanner_sandbox/gomod
 docker build -t depchain-govulncheck:latest scanner_sandbox/govulncheck
 docker build -t depchain-osv-scanner:latest scanner_sandbox/osv-scanner   # baseline comparison; slow first build
 ```
+
+## Dashboard
+
+<http://localhost:8000/dashboard/> is a read-only web page served by the backend
+(no build step, no internet needed). For each scanned release it shows:
+
+- **Top risks**: advisories ranked by DepChain's score, with the main node role;
+  click a row to see why it scored that way.
+- **Review & warnings**: real vulnerabilities that have no published severity
+  (to read by hand) and RustSec maintenance warnings.
+- **Evidence**: the OSV-Scanner coverage check, and for Geth the govulncheck
+  "is it called?" results and the ranking check, with its limits.
+- **Upgrade**: the comparison with another release of the same client.
 
 ## Demo
 

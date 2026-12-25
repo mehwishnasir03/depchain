@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>DepChain dashboard</title>
+<link rel="stylesheet" href="style.css">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 120 120'%3E%3Cpath d='M60 6 L106 22 V56 C106 86 86 106 60 115 C34 106 14 86 14 56 V22 Z' fill='%230B2545'/%3E%3Ccircle cx='60' cy='88' r='10' fill='%23F59E0B'/%3E%3C/svg%3E">
+</head>
+<body>
+<header class="topbar">
+  <a class="brand" href="#/">
+    <svg width="34" height="34" viewBox="0 0 120 120" aria-hidden="true">
+      <path d="M60 6 L106 22 V56 C106 86 86 106 60 115 C34 106 14 86 14 56 V22 Z" fill="#0B2545"/>
+      <path d="M60 34 L38 60 L60 88 L82 60 Z" fill="none" stroke="#5EEAD4" stroke-width="5" stroke-linejoin="round"/>
+      <circle cx="60" cy="34" r="8" fill="#fff"/><circle cx="38" cy="60" r="7" fill="#5EEAD4"/>
+      <circle cx="82" cy="60" r="7" fill="#5EEAD4"/><circle cx="60" cy="88" r="10" fill="#F59E0B"/>
+    </svg>
+    <span>Dep<b>Chain</b></span>
+  </a>
+  <span class="tagline">Dependency risk for blockchain nodes</span>
+</header>
+<main id="app" aria-live="polite">
+  <p class="muted">Loading…</p>
+</main>
+<footer class="foot">
+  DepChain reads only: this page shows results already computed by the API.
+  Scores use <code>depchain-risk-v1</code>. They cover known advisories only, not unknown flaws.
+</footer>
+<script src="app.js"></script>
+</body>
+</html>
