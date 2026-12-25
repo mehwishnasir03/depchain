@@ -96,11 +96,35 @@ def test_gradle_graph_feeds_the_zone_algorithm():
 
 # --- release image jars -----------------------------------------------------------------
 
-def test_first_party_jars_are_recognised():
+def test_first_party_jars_are_recognised_by_the_release_version():
     assert java_dist.is_first_party("besu-ethereum-core", "21.10.0", "21.10.0")
-    assert java_dist.is_first_party("plugin-api", "21.10.0", "v21.10.0")
-    assert not java_dist.is_first_party("log4j-core", "2.14.1", "21.10.0")
+    assert java_dist.is_first_party("crypto", "21.10.0", "v21.10.0")            # Besu's own crypto module
+    assert java_dist.is_first_party("core-support-test", "21.10.0-test-support", "21.10.0")
+    assert not java_dist.is_first_party("core", "4.8.6", "21.10.0")             # web3j's core, not Besu's
     assert not java_dist.is_first_party("besu-native-secp256k1", "0.4.3", "21.10.0")
+
+
+def test_guessed_groups_are_repaired_only_when_unambiguous():
+    declared = java_dist.declared_coordinates({
+        "a/build.gradle": "implementation 'org.web3j:core'\nimplementation 'org.web3j:abi'",
+        "gradle/versions.gradle": "dependency 'io.netty:netty-handler:4.1.65.Final'\n"
+                                  "dependencySet(group: 'com.google.errorprone', version: '2.8.0') {\n entry 'error_prone_core'\n}",
+        "b/build.gradle": "implementation 'org.example:crypto'\nimplementation 'org.other:crypto'"})
+    assert {"org.web3j:core", "io.netty:netty-handler", "com.google.errorprone:error_prone_core"} <= declared
+    comps = [{"name": "core", "purl": "pkg:maven/core/core@4.8.6?type=jar"},
+             {"name": "crypto", "purl": "pkg:maven/crypto/crypto@1.3.0"},              # two candidates: left alone
+             {"name": "log4j-core", "purl": "pkg:maven/org.apache.logging.log4j/log4j-core@2.14.1"}]
+    out, repaired = java_dist.repair_groups(comps, declared)
+    assert out[0]["purl"] == "pkg:maven/org.web3j/core@4.8.6?type=jar"
+    assert out[1]["purl"] == "pkg:maven/crypto/crypto@1.3.0" and out[2] == comps[2]
+    assert repaired == ["core:core -> org.web3j:core"]
+
+
+def test_coverage_lists_jars_syft_did_not_read():
+    doc = {"components": [{"type": "file", "name": "/src/lib/log4j-jul-2.14.1.jar"},
+                          {"type": "library", "name": "log4j-jul"}]}
+    c = java_dist.coverage(["log4j-core-2.14.1.jar", "log4j-jul-2.14.1.jar"], doc)
+    assert c == {"jars_total": 2, "jars_catalogued": 1, "jars_not_catalogued": ["log4j-core-2.14.1.jar"]}
 
 
 def _dir_stat():
@@ -288,8 +312,13 @@ class _SyftDocker:
                 raise fetch.NotFound(name)
 
             def run(self, image, **kw):
+                if kw.get("remove"):            # the jar listing
+                    return b"log4j-core-2.14.1.jar\nbesu-ethereum-core-21.10.0.jar\n"
                 docker.runs.append(kw)
                 return _SyftContainer(out)
+
+            def create(self, image, **kw):      # Gradle files: none in this fake
+                raise RuntimeError("no source volume in this test")
 
         self.images, self.volumes, self.containers = Images(), Volumes(), Containers()
 
@@ -313,7 +342,8 @@ def test_java_sbom_scans_the_release_jars_and_drops_besu_modules(besu_scan, monk
                {"type": "library", "bom-ref": "a", "name": "log4j-core", "version": "2.14.1",
                 "purl": "pkg:maven/org.apache.logging.log4j/log4j-core@2.14.1?type=jar"},
                {"type": "library", "bom-ref": "b", "name": "besu-ethereum-core", "version": tag,
-                "purl": f"pkg:maven/besu-ethereum-core/besu-ethereum-core@{tag}?type=jar"}]}
+                "purl": f"pkg:maven/besu-ethereum-core/besu-ethereum-core@{tag}?type=jar"},
+               {"type": "file", "bom-ref": "f", "name": "/src/lib/besu-ethereum-core-21.10.0.jar"}]}
     docker = _SyftDocker(doc)
     db = SessionLocal()
     try:
@@ -330,6 +360,10 @@ def test_java_sbom_scans_the_release_jars_and_drops_besu_modules(besu_scan, monk
     assert "org.apache.logging.log4j:log4j-core" in names
     assert not any("besu-ethereum-core" in n for n in names)
     assert state["status"] == "succeeded" and state["java_dist"]["first_party_jars_excluded"] == 1
+    assert docker.runs[0]["environment"]["SYFT_PARALLELISM"] == "1"
+    assert "size=512m" in docker.runs[0]["tmpfs"]["/tmp"]
+    assert state["java_dist"]["jars_not_catalogued"] == ["log4j-core-2.14.1.jar"]
+    assert "not catalogued: log4j-core-2.14.1.jar" in state["coverage_warning"]
 
 
 def test_backtest_ranks_by_structure_alone():

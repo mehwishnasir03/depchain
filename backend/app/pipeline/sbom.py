@@ -26,7 +26,7 @@ from typing import Any
 from sqlalchemy.orm import Session
 
 from app.db.models import Dependency, DependencyVersion, ReleaseDependency, Sbom, Scan
-from app.pipeline import cargo_graph, go_graph, java_dist, parse_sbom
+from app.pipeline import cargo_graph, go_graph, gradle_graph, java_dist, parse_sbom
 from app.pipeline.fetch import (
     FETCH_IMAGE,
     STATUS_FAILED,
@@ -337,15 +337,21 @@ def generate_sbom(
             cap_drop=["ALL"],
             security_opt=["no-new-privileges"],
             read_only=True,
-            tmpfs={f"/tmp": f"rw,size=32m,uid={SBOM_UID},gid={SBOM_GID}"},
-            mem_limit=SBOM_MEMORY_LIMIT,
-            memswap_limit=SBOM_MEMORY_LIMIT,
+            # Syft copies each jar to a temporary file before reading it; with
+            # a 32 MB /tmp, jars processed in parallel ran out of space and
+            # were silently skipped (log4j-core among them). Java scans get a
+            # larger /tmp and process one archive at a time.
+            tmpfs={f"/tmp": (f"rw,size={java_dist.SYFT_TMPFS if java else '32m'},"
+                             f"uid={SBOM_UID},gid={SBOM_GID}")},
+            mem_limit=java_dist.SYFT_MEMORY_LIMIT if java else SBOM_MEMORY_LIMIT,
+            memswap_limit=java_dist.SYFT_MEMORY_LIMIT if java else SBOM_MEMORY_LIMIT,
             pids_limit=SBOM_PIDS_LIMIT,
             network_mode="none",
             environment={
                 "SYFT_CACHE_DIR": "/tmp/.cache",
                 "SYFT_CHECK_FOR_APP_UPDATE": "false",
                 "HOME": "/tmp",
+                **({"SYFT_PARALLELISM": "1"} if java else {}),
             },
             labels={
                 "depchain.scan_id": str(scan_id),
@@ -491,7 +497,24 @@ def generate_sbom(
                 if not java_dist.is_first_party(str(c.get("name") or ""), str(c.get("version") or ""),
                                                 version_tag)]
         first_party_jars = len(document.get("components") or []) - len(kept)
+        # Jars without Maven metadata get a guessed group ("core:core");
+        # fill the real one from the build's own declarations where that is
+        # unambiguous, so OSV is asked about the right package.
+        declared: set[str] = set()
+        try:
+            declared = java_dist.declared_coordinates(
+                gradle_graph.read_project(docker_client, volume, FETCH_IMAGE)
+            )
+        except Exception as exc:  # noqa: BLE001 - repair is best effort
+            logger.warning("Scan %s: could not read Gradle declarations: %s", scan_id, exc)
+        kept, repaired = java_dist.repair_groups(kept, declared)
         parse_document = {**document, "components": kept}
+        java_state = {**(java_state or {}), "groups_repaired": repaired}
+        try:
+            jar_names = java_dist.list_jars(docker_client, volume, FETCH_IMAGE)
+            java_state.update(java_dist.coverage(jar_names, document))
+        except Exception as exc:  # noqa: BLE001 - coverage check is best effort
+            logger.warning("Scan %s: could not list the copied jars: %s", scan_id, exc)
     try:
         result = parse_sbom.parse_sbom(
             db, scan_id, parse_document, exclude_purl_names=exclude
@@ -546,6 +569,10 @@ def generate_sbom(
         warnings=warnings,
         **({"java_dist": {**java_state, "first_party_jars_excluded": first_party_jars}}
            if java_state else {}),
+        **({"coverage_warning": (
+            f"Syft catalogued {java_state['jars_catalogued']} of {java_state['jars_total']} jars; "
+            f"not catalogued: {', '.join(java_state['jars_not_catalogued'][:10])}")}
+           if java_state and java_state.get("jars_not_catalogued") else {}),
     )
     logger.info(
         "Scan %s: SBOM %s stored (%s, %d components); %d dependencies, "

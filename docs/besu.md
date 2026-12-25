@@ -17,6 +17,24 @@ volume; Syft then catalogues the jars. Besu's own module jars (release version
 and a Besu name) are left out as first party. The image reference and digest
 are recorded with the scan.
 
+## Checks recorded with every Java scan
+
+* **Coverage:** DepChain lists the jars it copied and compares them with the
+  archives Syft read (`java_dist.jars_not_catalogued`, plus a
+  `coverage_warning`). The first live run read only part of the jars: Syft
+  copies each jar to `/tmp`, and a 32 MB `/tmp` filled up while jars were read
+  in parallel, so `log4j-core`, `log4j-api`, `netty-handler` and `vertx-core`
+  were silently skipped. Java scans now get a 512 MB `/tmp` and read one jar
+  at a time.
+* **Group repair:** jars without Maven metadata get a guessed name from Syft
+  (web3j's `core-4.8.6.jar` became `core:core`). When exactly one library the
+  build declares has that artifact name, DepChain uses its real group
+  (`org.web3j:core`), so OSV is asked about the right package
+  (`java_dist.groups_repaired`).
+* **First party:** Besu's own module jars carry the release version
+  (`core-21.10.0.jar`, `crypto-21.10.0.jar`); they are left out by version,
+  not by name.
+
 ## Known limits
 
 1. **Only directly declared libraries get a role.** `build.gradle` lists what
