@@ -17,7 +17,7 @@ Team: Mehwish Naz (lead), Bushra Laraib, Altaf Younis. Department of Cyber Secur
 | Risk score v1 (`depchain-risk-v1`, tag `formula-v1-frozen`) | Built, with a package-level variant |
 | Reachability cross-check with govulncheck | Built: offline database, no-network sandbox (`POST /scans/{id}/reachability?pattern=./...`) |
 | Solana Agave (Rust) | Built: SBOM and crate graph from the root `Cargo.lock`, Agave role zones (`backend/app/taxonomy/agave_zones.json`), OSV matching and risk score. Live results: v4.5.0 has 943 third-party crates and 30 advisories (12 real vulnerabilities, 18 RustSec warnings); upgrading from v2.0.24 cuts real vulnerabilities from 49 to 12. Method and limits: `docs/agave.md` |
-| Hyperledger Besu (Java) | Built: SBOM from the official release image's jars, roles from Gradle module declarations, Maven OSV matching, Log4j backtest script. Method and limits: `docs/besu.md`. Live scan pending |
+| Hyperledger Besu (Java) | Built: SBOM from the official release image's jars, roles from Gradle module declarations, Maven OSV matching, Log4j backtest script. Live: Besu 21.10.0 (175 libraries); Log4Shell is the #1 finding, log4j-core is in the top 9% by structure alone, and the 21.10.6 upgrade removes all four Log4j CVEs. Method, limits and the backtest: `docs/besu.md` |
 | Upgrade advisor: compare two releases (`GET /scans/{a}/compare/{b}`) | Built |
 | Historical CVE backtest, AUC / precision@k evaluation | Planned |
 | Web dashboard | Planned (REST API + Swagger exist) |

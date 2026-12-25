@@ -63,5 +63,33 @@ docker compose exec backend python -m scripts.backtest_structure <scan_id> org.a
 ```
 
 Read the answer together with how many other libraries share log4j-core's
-value: a top rank shared with most dependencies says little. The result is
-recorded below once the scan has run.
+value: a top rank shared with most dependencies says little.
+
+### Result (live scans, December 2026)
+
+Besu 21.10.0 (scan 12): 208 jars copied from `hyperledger/besu:21.10.0`, 207
+read by Syft (`javax.inject-1.jar` not read), 26 guessed groups repaired, Besu's
+own module jars left out. 175 third-party dependencies: 53 have a role from the
+Gradle declarations, 122 arrive transitively and keep the unknown context.
+
+**Structure alone, no vulnerability data (the "before 10 December" view):**
+`log4j-core` has role context **C = 1.00**, the highest value, because the
+consensus, p2p, RPC, cryptography and storage modules declare it. It shares
+that top value with 14 other libraries: **15 of 175 dependencies (about 9%)**.
+So DepChain's structural signal alone would have put log4j-core in the small
+group of libraries worth watching most closely, but not singled it out.
+
+**With today's data:** Log4Shell (`CVE-2021-44228`, KEV) is DepChain's #1
+finding for Besu 21.10.0 (score 10.0), followed by `CVE-2021-45046` (KEV) and
+`CVE-2021-45105`, all in log4j-core. With CVSS 10 and KEV, a severity-sorted
+scanner would also put it first; the structural result above is the part only
+DepChain adds.
+
+**Upgrade advisor, 21.10.0 -> 21.10.6:** removes 13 advisories (3 high, 2 KEV),
+adds none; all four log4j-core CVEs (`CVE-2021-44228`, `-45046`, `-45105`,
+`-44832`) are removed as log4j-core goes from 2.14.1 to 2.17.1. 124 remain
+(16 high), so the patch release fixed Log4j but not the rest.
+
+**Limits of this backtest:** one incident, one client; the role comes from
+where log4j-core is *declared* (runtimeOnly in many modules), not from how its
+code is used; and the KEV and CVSS values used for the scores are today's.
