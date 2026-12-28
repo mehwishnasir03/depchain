@@ -96,7 +96,7 @@ async function showHome() {
 }
 
 // ---------- one scan ----------
-const TABS = [["risks", "Top risks"], ["review", "Review & warnings"], ["evidence", "Evidence"], ["upgrade", "Upgrade"]];
+const TABS = [["risks", "Top risks"], ["review", "Review & warnings"], ["libraries", "Libraries"], ["evidence", "Evidence"], ["upgrade", "Upgrade"]];
 
 async function showScan(id, tab) {
   app.replaceChildren(h("p", { class: "muted" }, "Loading scan…"));
@@ -138,6 +138,7 @@ async function showScan(id, tab) {
 
   if (tab === "risks") body.replaceChildren(risksView(risk, aiNotes));
   else if (tab === "review") body.replaceChildren(reviewView(unscored, findings));
+  else if (tab === "libraries") body.replaceChildren(await librariesView(scan));
   else if (tab === "evidence") body.replaceChildren(await evidenceView(scan));
   else if (tab === "upgrade") body.replaceChildren(await upgradeView(scan, scans));
 }
@@ -327,4 +328,70 @@ function changes(title, items) {
     h("thead", {}, h("tr", {}, h("th", {}, "Library"), h("th", {}, "Advisory"), h("th", {}, "Versions"), h("th", { class: "num" }, "Score before → after"))),
     h("tbody", {}, items.map((i) => h("tr", {}, h("td", {}, i.package_name), h("td", {}, i.advisory_key, i.is_kev ? h("span", { class: "chip bad" }, "KEV") : null),
       h("td", {}, `${i.from_version || "–"} → ${i.to_version || "–"}`), h("td", { class: "num" }, `${fmt(i.from_score)} → ${fmt(i.to_score)}`)))))));
+}
+
+// ---------- libraries: what each library does x where it sits ----------
+const FN_LABEL = { cryptography: "cryptography", networking: "networking", rpc_api: "RPC / API server",
+  serialization: "serialization", storage: "storage", compression: "compression", concurrency: "concurrency",
+  observability: "logging / metrics", cli_config: "CLI / config", math_data: "math / data structures",
+  platform: "OS / platform", build_codegen: "build / codegen", testing: "testing", cloud_sdk: "cloud SDK",
+  chain_protocol: "blockchain protocol libs", utility: "utility", unclassified: "unclassified" };
+const METHOD_LABEL = { manual: "set by a person", seed: "curated list", keyword: "name rule (0.6)", unclassified: "no rule matched" };
+
+async function librariesView(scan) {
+  const r = await tryApi(`/scans/${scan.id}/functional`);
+  if (r._error) return errorBox(r._error);
+  const t = r.totals;
+  const out = h("div", {});
+  add(out, h("div", { class: "grid" },
+    stat(t.dependencies, "libraries in this release"),
+    stat(t.with_zone, "reached from a node zone"),
+    stat(r.sensitive_crossings.count, "sensitive crossings", r.sensitive_crossings.count ? "warn" : "good"),
+    stat(r.sensitive_crossings.with_findings, "sensitive crossings with advisories", r.sensitive_crossings.with_findings ? "bad" : "good"),
+    stat(t.unclassified, "not labelled (never guessed)", t.unclassified ? "warn" : "good")));
+  add(out, h("div", { class: "note info" }, r.note,
+    ` Labels: ${Object.entries(t.by_method).map(([k, v]) => `${v} ${METHOD_LABEL[k] || k}`).join(", ")}.`));
+
+  // function summary
+  const fnRows = Object.entries(r.by_function).sort((a, b) => b[1].dependencies - a[1].dependencies);
+  add(out, h("section", { class: "card" }, h("h2", {}, "What the libraries do"),
+    h("div", { class: "table-wrap" }, h("table", {},
+      h("thead", {}, h("tr", {}, h("th", {}, "Function"), h("th", { class: "num" }, "Libraries"), h("th", { class: "num" }, "Reached from a zone"),
+        h("th", { class: "num" }, "With advisories"), h("th", { class: "num" }, "Advisories"), h("th", { class: "num" }, "Highest score"))),
+      h("tbody", {}, fnRows.map(([k, v]) => h("tr", {}, h("td", {}, FN_LABEL[k] || k), h("td", { class: "num" }, v.dependencies),
+        h("td", { class: "num" }, v.with_zone), h("td", { class: "num" }, v.with_findings), h("td", { class: "num" }, v.findings),
+        h("td", { class: "num" }, v.max_score === null ? "–" : scoreBadge(v.max_score)))))))));
+
+  // matrix
+  const zones = [...r.zones, "(no zone)"];
+  add(out, h("section", { class: "card" }, h("h2", {}, "Function × node zone"),
+    h("p", { class: "muted small" }, "Number of libraries of each function reached from each zone. A library can be reached from several zones."),
+    h("div", { class: "table-wrap" }, h("table", {},
+      h("thead", {}, h("tr", {}, h("th", {}, "Function"), zones.map((z) => h("th", { class: "num" }, ROLE_LABEL[z] || z)))),
+      h("tbody", {}, fnRows.map(([k]) => h("tr", {}, h("td", {}, FN_LABEL[k] || k),
+        zones.map((z) => h("td", { class: "num" }, (r.matrix[k] || {})[z] || "")))))))));
+
+  // crossings
+  const cx = r.sensitive_crossings;
+  add(out, h("section", { class: "card" }, h("h2", {}, "Sensitive crossings"),
+    h("p", { class: "muted small" }, "Libraries that handle secrets or parse outside input, reached from consensus, cryptography, p2p or RPC code. Reported for review; the score does not use these labels."),
+    cx.items.length ? h("div", { class: "table-wrap" }, h("table", {},
+      h("thead", {}, h("tr", {}, h("th", {}, "Library"), h("th", {}, "Function"), h("th", {}, "Zones"), h("th", { class: "num" }, "Advisories"), h("th", { class: "num" }, "Highest score"))),
+      h("tbody", {}, cx.items.map((d) => h("tr", {}, h("td", {}, `${d.package_name} ${d.version}`),
+        h("td", {}, FN_LABEL[d.function] || d.function, " ", h("span", { class: "chip off" }, METHOD_LABEL[d.method] || d.method)),
+        h("td", {}, Object.keys(d.zones).map((z) => h("span", { class: "chip" }, ROLE_LABEL[z] || z))),
+        h("td", { class: "num" }, d.findings), h("td", { class: "num" }, d.max_score === null ? "–" : scoreBadge(d.max_score))))))) 
+      : h("p", { class: "muted" }, "None in this release.")));
+
+  // agreement
+  add(out, h("section", { class: "card" }, h("h2", {}, "Do zone and function agree?"),
+    h("p", { class: "muted small" }, "If they always agreed, one dimension would be enough. Where they differ, the two views tell you different things."),
+    list(r.agreement.map((a) => `${a.in_zone} libraries reached from ${ROLE_LABEL[a.zone] || a.zone} code; ${a.both} of them are ${FN_LABEL[a.function] || a.function} libraries` +
+      (a.share_of_zone_with_function === null ? "." : ` (${Math.round(a.share_of_zone_with_function * 100)}%).`) +
+      ` ${a.of_function} ${FN_LABEL[a.function] || a.function} libraries in total.`))));
+
+  const bt = r.build_or_test_on_runtime_path;
+  if (bt.count) add(out, h("section", { class: "card" }, h("h2", {}, `Build or test libraries reached from node code (${bt.count})`),
+    h("p", { class: "muted small" }, bt.note), list(bt.items.map((d) => `${d.package_name} ${d.version} (${FN_LABEL[d.function]})`))));
+  return out;
 }

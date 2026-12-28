@@ -20,9 +20,10 @@ Team: Mehwish Naz (lead), Bushra Laraib, Altaf Younis. Department of Cyber Secur
 | Hyperledger Besu (Java) | Built: SBOM from the official release image's jars, roles from Gradle module declarations, Maven OSV matching, Log4j backtest script. Live: Besu 21.10.0 (175 libraries); Log4Shell is the #1 finding, log4j-core is in the top 9% by structure alone, and the 21.10.6 upgrade removes all four Log4j CVEs. Method, limits and the backtest: `docs/besu.md` |
 | Upgrade advisor: compare two releases (`GET /scans/{a}/compare/{b}`) | Built |
 | Historical CVE backtest, AUC / precision@k evaluation | Planned |
-| Web dashboard | Planned (REST API + Swagger exist) |
+| Web dashboard (`/dashboard/`) | Built: top risks with the reasons, review & warnings, libraries (function × zone), evidence (RQ3, baseline, reachability), upgrade |
+| Functional taxonomy: what each library does, crossed with where it sits (`docs/functional-taxonomy.md`) | Built: 17 categories, curated list + name rules, people's labels, AI suggestions kept unused until a person approves them |
 | Deployment on Huawei Cloud (ECS, RDS for PostgreSQL, DCS for Redis) | Planned |
-| AI risk explanations, citing stored evidence only (`docs/ai-explanations.md`) | Built and tested with a fake endpoint; needs an LLM endpoint (planned: Huawei Cloud ModelArts Studio) |
+| AI risk explanations, citing stored evidence only (`docs/ai-explanations.md`) | Built; tested live with Groq (`openai/gpt-oss-120b`): 5 of 5 notes passed the fact check |
 
 ## Results so far (Geth v1.10.26)
 
@@ -34,7 +35,7 @@ Team: Mehwish Naz (lead), Bushra Laraib, Altaf Younis. Department of Cyber Secur
 | govulncheck (Go's official reachability tool), Geth v1.10.26, `./cmd/geth` | Third-party libraries: 52 advisories, of which 3 have a vulnerable function actually called (2 in `golang-jwt/jwt/v4`, 1 in `golang.org/x/text`), 1 is imported but not called, 48 are never imported. Go standard-library advisories are reported separately (`source=stdlib`): they depend on the Go version that builds the code (here the sandbox's Go 1.25.0), not on Geth's dependencies. The whole-repository run (`./...`) was not completed: it needs more memory than our 7.5 GB test laptop has. |
 | Example false alarm | 22 advisories in `golang.org/x/crypto/ssh` (CVSS up to 10.0), reached only by the side tool `cmd/puppeth`; none reachable from the main Geth binary |
 | Geth's own packages mapped to role zones | 152 of 179 (84.9%) |
-| Automated tests | 482 passing, 3 skipped |
+| Automated tests | 506 passing, 3 skipped |
 
 Role weights in the score are documented assumptions, not measured values, and
 the score has not yet been validated against historical incidents.
@@ -56,7 +57,7 @@ Open the dashboard at <http://localhost:8000/dashboard/> and the API docs at <ht
 docker compose exec backend python -m pytest -q
 ```
 
-Expected: `482 passed, 3 skipped`.
+Expected: `506 passed, 3 skipped`.
 
 ## Sandbox images (build once)
 

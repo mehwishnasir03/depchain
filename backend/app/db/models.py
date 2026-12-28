@@ -261,3 +261,47 @@ class AiExplanation(Base):
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()
     )
+
+
+class LibraryFunctionLabel(Base):
+    """A person's label for what a library does (functional taxonomy).
+
+    Overrides the curated list and the name rules in
+    ``app/taxonomy/functional.py``. ``method`` is ``manual`` (typed by a
+    person) or ``approved-suggestion`` (an AI suggestion a person approved).
+    Keyed by package, not by version: what a library does does not change
+    between its versions.
+    """
+
+    __tablename__ = "library_function_labels"
+    __table_args__ = (
+        UniqueConstraint("ecosystem", "package_name", name="uq_lib_function_labels_pkg"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    ecosystem: Mapped[str] = mapped_column(Text, nullable=False)
+    package_name: Mapped[str] = mapped_column(Text, nullable=False)
+    role: Mapped[str] = mapped_column(Text, nullable=False)
+    method: Mapped[str] = mapped_column(Text, nullable=False)
+    note: Mapped[Optional[str]] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+
+
+class LibraryFunctionSuggestion(Base):
+    """An AI suggestion for a library's function: never used until approved."""
+
+    __tablename__ = "library_function_suggestions"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    ecosystem: Mapped[str] = mapped_column(Text, nullable=False)
+    package_name: Mapped[str] = mapped_column(Text, nullable=False)
+    role: Mapped[str] = mapped_column(Text, nullable=False)
+    reason: Mapped[Optional[str]] = mapped_column(Text)
+    status: Mapped[str] = mapped_column(Text, nullable=False)  # pending | approved | rejected
+    model: Mapped[str] = mapped_column(Text, nullable=False)
+    scan_id: Mapped[Optional[int]] = mapped_column(Integer, ForeignKey("scans.id"))
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
