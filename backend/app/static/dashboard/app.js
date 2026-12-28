@@ -100,7 +100,10 @@ const TABS = [["risks", "Top risks"], ["review", "Review & warnings"], ["evidenc
 
 async function showScan(id, tab) {
   app.replaceChildren(h("p", { class: "muted" }, "Loading scan…"));
-  const [scans, risk, findings] = await Promise.all([tryApi("/scans"), tryApi(`/scans/${id}/risk?limit=2000`), tryApi(`/scans/${id}/findings?limit=5000`)]);
+  const [scans, risk, findings, notes] = await Promise.all([tryApi("/scans"), tryApi(`/scans/${id}/risk?limit=2000`),
+    tryApi(`/scans/${id}/findings?limit=5000`), tryApi(`/scans/${id}/explanations`)]);
+  const aiNotes = {};
+  for (const n of (notes._error ? [] : notes.entries || [])) if (n.status === "accepted") aiNotes[n.finding_id] = n;
   if (scans._error) { app.replaceChildren(errorBox(scans._error)); return; }
   const scan = scans.find((s) => s.id === id);
   if (!scan) { app.replaceChildren(h("p", { class: "err" }, `Scan ${id} not found.`), h("a", { href: "#/" }, "Back to scans")); return; }
@@ -133,13 +136,13 @@ async function showScan(id, tab) {
   const body = h("div", { role: "tabpanel" }, h("p", { class: "muted" }, "Loading…"));
   app.replaceChildren(header, tabs, body);
 
-  if (tab === "risks") body.replaceChildren(risksView(risk));
+  if (tab === "risks") body.replaceChildren(risksView(risk, aiNotes));
   else if (tab === "review") body.replaceChildren(reviewView(unscored, findings));
   else if (tab === "evidence") body.replaceChildren(await evidenceView(scan));
   else if (tab === "upgrade") body.replaceChildren(await upgradeView(scan, scans));
 }
 
-function risksView(risk) {
+function risksView(risk, aiNotes) {
   if (risk._error) {
     return h("div", { class: "card" }, h("h2", {}, "Top risks"), risk._error.status === 409
       ? h("p", { class: "muted" }, "The risk step has not run for this scan yet (POST /scans/{id}/risk).") : errorBox(risk._error));
@@ -150,6 +153,9 @@ function risksView(risk) {
     const detail = h("tr", { class: "detail", hidden: true }, h("td", { colspan: 7 },
       e.summary ? h("div", {}, h("b", {}, "Advisory: "), e.summary) : null,
       h("div", {}, h("b", {}, "Why this score: "), e.explanation),
+      aiNotes[e.finding_id] ? h("div", { class: "note info" }, h("b", {}, "AI note "),
+        h("span", { class: "chip ok" }, "checked against the scan's facts"), " ", aiNotes[e.finding_id].summary,
+        h("div", { class: "small muted" }, `Cites: ${aiNotes[e.finding_id].cited_fact_ids.join(", ")} · model ${aiNotes[e.finding_id].model}`)) : null,
       h("div", {}, `Severity part ${fmt(e.s_component, 2)} × role context ${fmt(e.c_component, 2)}`,
         e.context_known ? "" : " (context unknown: neutral value used)",
         e.kev_floor_applied ? " · raised to the KEV floor" : "",
@@ -159,7 +165,7 @@ function risksView(risk) {
     const row = h("tr", { class: "clickable", tabindex: "0", "aria-expanded": "false",
       onclick: () => toggle(), onkeydown: (ev) => { if (ev.key === "Enter" || ev.key === " ") { ev.preventDefault(); toggle(); } } },
       h("td", { class: "num" }, scoreBadge(e.final_score)),
-      h("td", {}, e.package_name),
+      h("td", {}, e.package_name, aiNotes[e.finding_id] ? [" ", h("span", { class: "chip ok", title: "AI note available" }, "AI")] : null),
       h("td", {}, e.version),
       h("td", {}, e.advisory_key, e.is_kev ? h("span", { class: "chip bad" }, "KEV") : null),
       h("td", {}, role ? ROLE_LABEL[role.role] || role.role : h("span", { class: "muted" }, "unknown")),

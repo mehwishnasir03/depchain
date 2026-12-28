@@ -17,7 +17,7 @@ import json
 import re
 from dataclasses import dataclass, field
 
-from app.ai.facts import Fact, fact_numbers, numbers_in
+from app.ai.facts import Fact, advisory_ids_in, fact_numbers, normalize_text, numbers_in
 
 MAX_SUMMARY_CHARS = 700
 # Numbers a note may always use: the top of the 0..10 score scale.
@@ -58,7 +58,7 @@ def verify(reply_text: str, facts: list[Fact]) -> Verdict:
     cites = data.get("cites")
     if not isinstance(summary, str) or not summary.strip():
         return Verdict(STATUS_REJECTED, None, reason="summary is missing or empty")
-    summary = summary.strip()
+    summary = normalize_text(summary).strip()
     if len(summary) > MAX_SUMMARY_CHARS:
         return Verdict(STATUS_REJECTED, None, reason="summary is too long")
     if not isinstance(cites, list) or not cites or not all(isinstance(c, str) for c in cites):
@@ -70,6 +70,17 @@ def verify(reply_text: str, facts: list[Fact]) -> Verdict:
         return Verdict(
             STATUS_REJECTED, None, cites=list(cites),
             reason=f"note cites unknown fact ids: {', '.join(unknown)}",
+        )
+
+    # Advisory ids are not checked as numbers, so check them as names: every
+    # id the note mentions must be one of this finding's facts (its own
+    # advisory and aliases), never an id the model brought in.
+    known_text = " ".join(f.text for f in facts)
+    stray = sorted(advisory_ids_in(summary) - advisory_ids_in(known_text))
+    if stray:
+        return Verdict(
+            STATUS_REJECTED, None, cites=list(cites),
+            reason=f"note names advisories that are not in the finding's facts: {', '.join(stray)}",
         )
 
     allowed = fact_numbers(facts, set(cites)) | set(ALWAYS_ALLOWED_NUMBERS)

@@ -158,3 +158,27 @@ def test_ids_and_versions_in_a_note_are_not_treated_as_numbers():
     facts = build_facts(_entry())
     note = "CVE-2026-46595 affects golang.org/x/crypto in Geth v1.10.26 and scores 10.00."
     assert verify(_reply(note, ["F7.advisory", "F7.score"]), facts).status == STATUS_ACCEPTED
+
+
+# --- typographic hyphens and advisory names (live gpt-oss replies) -------------
+
+def _v(summary, cites, facts):
+    import json as _json
+    from app.ai.verify import verify
+    return verify(_json.dumps({"summary": summary, "cites": cites}), facts)
+
+
+def test_typographic_hyphens_in_ids_are_not_read_as_numbers():
+    from app.ai.facts import Fact
+    facts = [Fact("F1.advisory", "Advisory CVE-2021-44228: Log4Shell."), Fact("F1.cvss", "CVSS 10.0.", (10.0,))]
+    v = _v("CVE\u20112021\u201144228 has a CVSS score of 10.0.", ["F1.advisory", "F1.cvss"], facts)
+    assert v.status == "accepted"
+    assert "CVE-2021-44228" in v.summary   # stored with plain hyphens
+
+
+def test_a_note_cannot_name_an_advisory_it_does_not_cite():
+    from app.ai.facts import Fact
+    facts = [Fact("F1.advisory", "Advisory CVE-2021-44228."), Fact("F1.kev", "On the KEV list.")]
+    assert _v("CVE-2021-44228 is exploited in the wild.", ["F1.kev"], facts).status == "accepted"
+    v = _v("CVE-2021-45046 is exploited in the wild.", ["F1.kev"], facts)
+    assert v.status == "rejected" and "CVE-2021-45046" in v.reason

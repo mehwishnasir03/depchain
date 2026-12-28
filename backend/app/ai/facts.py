@@ -52,9 +52,24 @@ _PATH_TOKENS = re.compile(r"\S*/\S*")
 _NUMBER = re.compile(r"(?<![\w.])\d+(?:\.\d+)?(?![\w])")
 
 
+# Models often write identifiers with typographic hyphens (U+2011 "CVE‑2021‑44228")
+# or narrow spaces; read them as plain ASCII so ids are still recognised.
+_DASHES = re.compile("[\u2010-\u2015\u2212\ufe58\ufe63\uff0d]")
+_SPACES = re.compile("[\u00a0\u2007\u202f]")
+
+
+def normalize_text(text: str) -> str:
+    return _SPACES.sub(" ", _DASHES.sub("-", text))
+
+
+def advisory_ids_in(text: str) -> set[str]:
+    """Advisory identifiers (CVE, GHSA, GO, PYSEC, RUSTSEC) named in ``text``."""
+    return {m.group(0).upper() for m in _ID_TOKENS.finditer(normalize_text(text))}
+
+
 def numbers_in(text: str) -> tuple[float, ...]:
     """Numbers a reader would see in ``text``, ignoring ids, versions and paths."""
-    cleaned = _ID_TOKENS.sub(" ", text)
+    cleaned = _ID_TOKENS.sub(" ", normalize_text(text))
     cleaned = _PATH_TOKENS.sub(" ", cleaned)
     cleaned = _VERSION_TOKENS.sub(" ", cleaned)
     out = []

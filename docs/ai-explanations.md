@@ -46,3 +46,18 @@ Apply the new table once: `docker compose exec backend alembic upgrade head`.
   be worded badly; that is why the facts are stored next to it.
 - Notes are only as good as the stored evidence (for example, role weights are
   documented assumptions).
+
+## Live run (December 2026)
+
+Connected to Groq (`LLM_BASE_URL=https://api.groq.com/openai/v1`,
+`LLM_MODEL=openai/gpt-oss-120b`, key only in `.env`). First run on Besu 21.10.0's
+top 5 findings: 1 accepted, 4 rejected with "numbers not found in its cited
+facts: 2021, 44228". The model wrote advisory ids with typographic hyphens
+(`CVE‑2021‑44228`, U+2011), so the verifier did not recognise them as ids and
+read their digits as numbers. Fixed: text is normalised to ASCII hyphens and
+spaces before checking. The verifier also now rejects a note that names an
+advisory id which is not among the finding's own facts.
+
+Docker Compose takes `LLM_*` values from the shell before `.env`: after
+`set -a; . ./.env`, run `unset LLM_BASE_URL LLM_API_KEY LLM_MODEL` before
+`docker compose up -d backend`, or the old values stay in use.
