@@ -51,6 +51,16 @@ def test_short_tokens_need_word_boundaries():
     assert classify("console").role == "cli_config"
 
 
+def test_github_actions_are_ci_not_libraries():
+    label = classify("actions/checkout", ecosystem="github")
+    assert (label.role, label.method) == ("ci_workflow", "ecosystem")
+
+
+def test_guessed_maven_groups_left_unlabelled_when_ambiguous():
+    # Syft guessed "core:core"; it could be any 'core' jar, so DepChain does not guess
+    assert classify("core:core").role == functional.UNCLASSIFIED
+
+
 def test_manual_label_wins():
     label = classify("golang.org/x/crypto", manual={"golang.org/x/crypto": "utility"})
     assert (label.role, label.method) == ("utility", "manual")

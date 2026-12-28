@@ -30,7 +30,7 @@ def taxonomy() -> dict[str, Any]:
         "version": functional.TAXONOMY_VERSION,
         "categories": functional.CATEGORIES,
         "unclassified": functional.UNCLASSIFIED,
-        "order": ["manual (a person's label or approved suggestion)", "seed (curated list)",
+        "order": ["manual (a person's label or approved suggestion)", "ecosystem (GitHub Actions are CI steps)", "seed (curated list)",
                   "keyword (name rules, confidence 0.6)", "unclassified (never guessed)"],
         "seed_size": len(functional.SEED),
         "keyword_rules": len(functional.KEYWORD_RULES),

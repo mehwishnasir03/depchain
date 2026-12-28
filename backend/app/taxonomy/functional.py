@@ -51,7 +51,10 @@ CATEGORIES: dict[str, str] = {
     "cloud_sdk": "Cloud and third-party service SDKs (AWS, Azure, GCP, Cloudflare, Kubernetes)",
     "chain_protocol": "Blockchain protocol types and SDKs published as separate libraries (Solana SDK crates, web3j, Ethereum consensus-spec libraries)",
     "utility": "General helpers: errors, strings, time, regex, UUIDs, bytes, iterators",
+    "ci_workflow": "CI workflow steps (GitHub Actions): run on the build server, never inside the node",
 }
+# Ecosystems whose components are not node libraries at all.
+ECOSYSTEM_ROLES: dict[str, str] = {"github": "ci_workflow"}
 UNCLASSIFIED = "unclassified"
 
 # Exact package names, as DepChain stores them (Go module path without a
@@ -203,7 +206,17 @@ _MORE.update({
     "cli_config#2": "rpassword anstream",
     "cryptography#2": "universal-hash",
     "build_codegen#2": "enum-as-inner",
-    "observability#3": "console_error_panic_hook",
+    "observability#3": "console_error_panic_hook perfmark-api:perfmark-api",
+    # Besu 21.10 jars, reviewed by hand. Several carry a group Syft guessed
+    # (group == artifact, or a group built from the jar's package path).
+    "build_codegen#3": "com.github.javaparser:javaparser-core io.sundr:sundr-core org.checkerframework.checker.qual:checker-qual org.objectweb.asm:asm org.objectweb.asm.tree:asm-tree org.objectweb.asm.analysis:asm-analysis",
+    "concurrency#2": "io.projectreactor.reactor-core:reactor-core io.reactivex.rxjava2.rxjava:rxjava kotlinx-coroutines-core-jvm:kotlinx-coroutines-core-jvm kotlinx-coroutines-jdk8:kotlinx-coroutines-jdk8 org.jctools:jctools-core tuweni-concurrent-coroutines:tuweni-concurrent-coroutines",
+    "rpc_api#2": "io.vertx:vertx-auth-common io.vertx:vertx-bridge-common",
+    "storage#3": "javax.persistence:javax.persistence-api tuweni-kv:tuweni-kv",
+    "cli_config#4": "jline:jline",
+    "platform#4": "kotlin-stdlib-common:kotlin-stdlib-common kotlin-stdlib-jdk7:kotlin-stdlib-jdk7 kotlin-stdlib-jdk8:kotlin-stdlib-jdk8",
+    "utility#3": "okio-jvm:okio-jvm org.joda:joda-convert",
+    "networking#3": "tuweni-kademlia:tuweni-kademlia",
     "cryptography#3": "ark-ff-asm ark-poly ark-std trezor-client",
     "platform#3": "cpubits cpufeatures dispatch2 hidapi",
     "networking#2": "net2",
@@ -285,11 +298,13 @@ def _match_text(name: str) -> str:
 _SEED = {normalise(k): v for k, v in SEED.items()}
 
 
-def classify(name: str, manual: dict[str, str] | None = None) -> Label:
+def classify(name: str, manual: dict[str, str] | None = None, ecosystem: str | None = None) -> Label:
     """Label one package name (as DepChain stores it)."""
     key = normalise(name)
     if manual and key in manual:
         return Label(manual[key], "manual", 1.0)
+    if ecosystem and ecosystem.lower() in ECOSYSTEM_ROLES:
+        return Label(ECOSYSTEM_ROLES[ecosystem.lower()], "ecosystem", 1.0)
     if key in _SEED:
         return Label(_SEED[key], "seed", 1.0)
     # A Go sub-module inherits its parent's seed label (golang.org/x/crypto/...).

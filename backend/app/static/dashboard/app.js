@@ -335,8 +335,8 @@ const FN_LABEL = { cryptography: "cryptography", networking: "networking", rpc_a
   serialization: "serialization", storage: "storage", compression: "compression", concurrency: "concurrency",
   observability: "logging / metrics", cli_config: "CLI / config", math_data: "math / data structures",
   platform: "OS / platform", build_codegen: "build / codegen", testing: "testing", cloud_sdk: "cloud SDK",
-  chain_protocol: "blockchain protocol libs", utility: "utility", unclassified: "unclassified" };
-const METHOD_LABEL = { manual: "set by a person", seed: "curated list", keyword: "name rule (0.6)", unclassified: "no rule matched" };
+  chain_protocol: "blockchain protocol libs", utility: "utility", ci_workflow: "CI workflow (not in the node)", unclassified: "unclassified" };
+const METHOD_LABEL = { manual: "set by a person", ecosystem: "GitHub Actions", seed: "curated list", keyword: "name rule (0.6)", unclassified: "no rule matched" };
 
 async function librariesView(scan) {
   const r = await tryApi(`/scans/${scan.id}/functional`);

@@ -105,7 +105,7 @@ def build_report(db: Session, scan_id: int, rows: bool = True) -> dict[str, Any]
     counts, best, scored = _findings(db, scan_id)
 
     for d in deps:
-        label = functional.classify(d["package_name"], manual.get(d["ecosystem"]))
+        label = functional.classify(d["package_name"], manual.get(d["ecosystem"]), d["ecosystem"])
         d.update(function=label.role, method=label.method, confidence=label.confidence)
         z = zones.get(d["dependency_version_id"], {})
         d["zones"] = dict(sorted(z.items(), key=lambda kv: -kv[1]))

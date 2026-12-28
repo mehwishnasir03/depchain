@@ -29,6 +29,7 @@ Version: `depchain-functional-v1` (`backend/app/taxonomy/functional.py`).
 | cloud_sdk | AWS/Azure/GCP/Cloudflare/Kubernetes SDKs |
 | chain_protocol | blockchain protocol libraries published separately (Solana SDK crates, web3j, consensus-spec libraries) |
 | utility | errors, strings, time, regex, UUIDs, bytes |
+| ci_workflow | GitHub Actions steps that Syft found in the repository's CI files: they run on the build server, never in the node |
 | unclassified | no rule matched (DepChain never guesses) |
 
 `chain_protocol` was added during tuning. Agave pulls about 300 `solana-*` /
@@ -37,6 +38,9 @@ them into "cryptography" or "serialization" would have been wrong.
 
 ## How a label is chosen
 
+0. **ecosystem**: components from the `github` ecosystem (GitHub Actions) are
+   `ci_workflow`. They are kept because OSV has advisories for actions, but they
+   are not node libraries.
 1. **manual**: a person's label, or an AI suggestion a person approved
    (`library_function_labels`). Confidence 1.0.
 2. **seed**: a curated list of 642 package names reviewed by hand. Go
@@ -156,3 +160,18 @@ and 13; 10 and 11 were made before the Syft memory fix.
     `google.golang.org/protobuf` and `gorilla/websocket`.
   * Besu 21.10.0: `jackson-databind`, `dnsjava`, `snappy-java`, `okhttp`,
     `graphql-java`, `bouncycastle` and `vertx`.
+
+### Follow-up: the unlabelled names, reviewed by hand
+
+* **Geth v1.17.6:** all 6 unlabelled names were GitHub Actions (`actions/checkout`,
+  `actions/setup-go`, `vmactions/freebsd-vm`, ...), found in the repository's
+  CI workflow files. They now get the `ci_workflow` label from their ecosystem.
+* **Besu 21.10.0:** 24 of the 30 unlabelled jars were labelled by hand
+  (ASM, JavaParser and checker-qual → build_codegen; Reactor, RxJava, Kotlin
+  coroutines and JCTools → concurrency; JLine → cli_config; Tuweni KV →
+  storage; Tuweni Kademlia → networking; and so on).
+* **Left unlabelled on purpose:** `core:core`, `tuples:tuples` and `units:unit`.
+  Syft guessed their group from the jar name, so we cannot tell which project
+  they belong to. `org.connid:framework` and `org.connid:framework-internal`
+  are an identity-connector framework, and we could not confirm what Besu uses
+  them for. A person should check these in the image before labelling them.
