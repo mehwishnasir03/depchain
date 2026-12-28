@@ -209,6 +209,26 @@ function dedupe(list) {
 
 async function evidenceView(scan) {
   const parts = [];
+  const shift = await tryApi(`/scans/${scan.id}/validation/rank-shift`);
+  if (!shift._error && shift.n) {
+    const sev = shift.baselines.severity_only || {};
+    const label = { severity_only: "Severity only (same input, no node context)", cvss: "CVSS score", epss: "EPSS probability" };
+    parts.push(add(h("section", { class: "card" }),
+      h("h2", {}, "Does node context change the order? (RQ3)"),
+      h("p", { class: "muted small" }, `The same ${shift.n} scored advisories, ranked by DepChain and by what a team would use without it. A correlation of 1.00 means the same order; lower means DepChain reorders.`),
+      h("div", { class: "table-wrap" }, h("table", {},
+        h("thead", {}, h("tr", {}, h("th", {}, "Compared with"), h("th", { class: "num" }, "Advisories"), h("th", { class: "num" }, "Spearman"),
+          h("th", { class: "num" }, "Kendall"), h("th", { class: "num" }, "Top-10 shared"), h("th", { class: "num" }, "Distinct values (theirs / ours)"))),
+        h("tbody", {}, Object.entries(shift.baselines).map(([k, b]) => h("tr", {}, h("td", {}, label[k] || k), h("td", { class: "num" }, b.n),
+          h("td", { class: "num" }, fmt(b.spearman, 2)), h("td", { class: "num" }, fmt(b.kendall_tau_b, 2)),
+          h("td", { class: "num" }, b.overlap ? `${b.overlap.top_10.shared} / ${b.overlap.top_10.depchain}` : "–"),
+          h("td", { class: "num" }, b.distinct_values_baseline ? `${b.distinct_values_baseline} / ${b.distinct_values_depchain}` : "–")))))),
+      (sev.promoted || []).length ? h("div", {}, h("h3", {}, "Moved up by node context"), list(sev.promoted.map((m) =>
+        `${m.package_name} ${m.advisory_key}: rank ${fmt(m.rank_baseline, 0)} → ${fmt(m.rank_depchain, 0)} (${ROLE_LABEL[(m.main_role || {}).role] || "context unknown"})`))) : null,
+      (sev.demoted || []).length ? h("div", {}, h("h3", {}, "Moved down by node context"), list(sev.demoted.map((m) =>
+        `${m.package_name} ${m.advisory_key}: rank ${fmt(m.rank_baseline, 0)} → ${fmt(m.rank_depchain, 0)} (${ROLE_LABEL[(m.main_role || {}).role] || "context unknown"})`))) : null,
+      shift.note ? h("div", { class: "note" }, shift.note) : null));
+  }
   const base = await tryApi(`/scans/${scan.id}/baseline`);
   const card = h("section", { class: "card" }, h("h2", {}, "Coverage check against OSV-Scanner"));
   if (base._error) add(card, errorBox(base._error));

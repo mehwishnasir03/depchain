@@ -101,3 +101,15 @@ Build the sandbox once (slow the first time, it compiles OSV-Scanner):
   frozen formula `depchain-risk-v1` is not changed because of this result. A
   future version that uses the compiled-in signal must be tested on releases
   other than the one that suggested it.
+
+## 3. RQ3: does node context reorder priorities?
+
+`GET /scans/{id}/validation/rank-shift` (and the dashboard's Evidence tab;
+`python -m scripts.rank_shift` for all scans at once).
+
+For one scan's scored advisories, DepChain's order is compared with three
+orders a team would use without DepChain: severity only (same severity input,
+node context left out), the raw CVSS score, and EPSS. Reported: Spearman and
+Kendall tau-b, top-5/top-10 overlap, how many distinct values each order uses
+(ties a team must break by hand), and the advisories that moved most with the
+role that moved them. Results per scan are recorded in `docs/evaluation.md`.

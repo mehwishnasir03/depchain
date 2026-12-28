@@ -63,3 +63,33 @@ def spearman(xs: list[float], ys: list[float]) -> float | None:
     if vx == 0 or vy == 0:
         return None
     return cov / (vx * vy) ** 0.5
+
+
+def kendall_tau_b(xs: list[float], ys: list[float]) -> float | None:
+    """Kendall's tau-b (handles ties). None when undefined."""
+    n = len(xs)
+    if n < 2 or n != len(ys):
+        return None
+    concordant = discordant = ties_x = ties_y = 0
+    for i in range(n):
+        for j in range(i + 1, n):
+            dx = (xs[i] > xs[j]) - (xs[i] < xs[j])
+            dy = (ys[i] > ys[j]) - (ys[i] < ys[j])
+            if dx == 0 and dy == 0:
+                continue
+            if dx == 0:
+                ties_x += 1
+            elif dy == 0:
+                ties_y += 1
+            elif dx == dy:
+                concordant += 1
+            else:
+                discordant += 1
+    denom = ((concordant + discordant + ties_x) * (concordant + discordant + ties_y)) ** 0.5
+    return None if denom == 0 else (concordant - discordant) / denom
+
+
+def top_k(scores: list[float], k: int) -> set[int]:
+    """Indices whose (average, tie-shared) rank is within the first k."""
+    ranks = average_ranks_desc(scores)
+    return {i for i, r in enumerate(ranks) if r <= k}

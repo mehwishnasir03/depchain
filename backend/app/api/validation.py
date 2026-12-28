@@ -43,6 +43,16 @@ def reachability_validation(
     return report
 
 
+@router.get("/scans/{scan_id}/validation/rank-shift")
+def rank_shift_view(scan_id: int, db: Session = Depends(get_db)) -> dict[str, Any]:
+    """RQ3: how DepChain's order differs from severity-only, CVSS and EPSS orders."""
+    from app.db.models import Scan as _Scan
+    from app.validation import rank_shift
+    if db.get(_Scan, scan_id) is None:
+        raise HTTPException(status_code=404, detail=f"scan {scan_id} not found")
+    return rank_shift.rank_shift(db, scan_id)
+
+
 # --- OSV-Scanner baseline --------------------------------------------------------
 
 from fastapi import BackgroundTasks  # noqa: E402
