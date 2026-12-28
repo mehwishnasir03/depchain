@@ -121,3 +121,38 @@ docker compose exec backend python -m scripts.functional_report 12    # one scan
 | POST | `/scans/{id}/functional/suggest` | Ask the model about unlabelled names (`?include=keyword` also asks about rule-labelled ones); answers are stored as pending |
 | GET | `/functional/suggestions?status=pending` | Suggestions waiting for a person |
 | POST | `/functional/suggestions/{id}/approve` or `/reject` | A person decides |
+
+## Results on the stored scans (December 2026)
+
+`python -m scripts.functional_report` on the test laptop. Besu uses scans 12
+and 13; 10 and 11 were made before the Syft memory fix.
+
+| Scan | Release | Libraries | Curated list | Name rule | Unlabelled | Reached from a zone | Sensitive crossings (with advisories) | Crypto-zone libraries that are crypto libraries |
+|---|---|---|---|---|---|---|---|---|
+| 5 | Geth v1.17.6 | 172 | 111 | 55 | 6 | 147 | 40 (5) | 3 of 7 |
+| 7 | Geth v1.10.26 | 100 | 68 | 31 | 1 | 83 | 21 (4) | 3 of 4 |
+| 8 | Agave v4.5.0 | 943 | 444 | 499 | 0 | 943 | 266 (14) | 106 of 794 |
+| 9 | Agave v2.0.24 | 686 | 368 | 318 | 0 | 686 | 215 (31) | 68 of 405 |
+| 12 | Besu 21.10.0 | 178 | 54 | 94 | 30 | 53 | 26 (11) | 2 of 11 |
+| 13 | Besu 21.10.6 | 176 | 54 | 92 | 30 | 53 | 26 (11) | 2 of 11 |
+
+**Reading it honestly**
+
+* **Besu has 30 unlabelled libraries (17%).** The curated list was tuned on
+  Besu's `versions.gradle` (102 names), but the release image ships 178 jars.
+  This is the expected behaviour on names we have not seen, not a fault. They
+  are labelled by a person or through an approved AI suggestion.
+* **On Agave every crate is reached from some zone, and the cryptography zone
+  reaches 794 of 943 crates.** Agave's workspace crates depend on each other so
+  widely that structural exposure alone hardly separates libraries there. Only
+  13% of the crates the cryptography zone reaches are cryptography libraries.
+  The function label is what separates them. This is the clearest case for
+  keeping both dimensions (RQ1).
+* **Geth's zones are sharper.** In v1.10.26, 3 of the 4 libraries reached from
+  the cryptography zone are cryptography libraries.
+* The sensitive crossings with advisories are the libraries one would expect a
+  reviewer to look at first:
+  * Geth v1.10.26: `golang.org/x/crypto`, `golang-jwt/jwt`,
+    `google.golang.org/protobuf` and `gorilla/websocket`.
+  * Besu 21.10.0: `jackson-databind`, `dnsjava`, `snappy-java`, `okhttp`,
+    `graphql-java`, `bouncycastle` and `vertx`.

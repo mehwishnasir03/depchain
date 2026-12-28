@@ -113,3 +113,57 @@ node context left out), the raw CVSS score, and EPSS. Reported: Spearman and
 Kendall tau-b, top-5/top-10 overlap, how many distinct values each order uses
 (ties a team must break by hand), and the advisories that moved most with the
 role that moved them. Results per scan are recorded in `docs/evaluation.md`.
+
+### RQ3 results (December 2026, run on the test laptop)
+
+Scans 10 and 11 are earlier Besu runs made before the Syft memory fix and are
+left out. Besu figures use scans 12 (21.10.0) and 13 (21.10.6).
+
+| Scan | Release | Scored advisories | ρ vs severity-only | τ-b | Top-10 shared | ρ vs CVSS | ρ vs EPSS | Distinct values (DepChain / severity-only) |
+|---|---|---|---|---|---|---|---|---|
+| 5 | Geth v1.17.6 | 27 | 0.32 | 0.26 | 5 of 10 | 0.46 | 0.20 | 15 / 7 |
+| 7 | Geth v1.10.26 | 85 | 0.70 | 0.59 | 8 of 8 | 0.74 | 0.23 | 39 / 22 |
+| 8 | Agave v4.5.0 | 5 | 0.67 | 0.53 | 5 of 5 | 1.00 | -0.50 | 5 / 4 |
+| 9 | Agave v2.0.24 | 42 | 0.91 | 0.78 | 8 of 10 | 0.93 | 0.19 | 26 / 13 |
+| 12 | Besu 21.10.0 | 140 | 0.84 | 0.72 | 4 of 6 | 0.83 | 0.33 | 41 / 29 |
+| 13 | Besu 21.10.6 | 127 | 0.82 | 0.69 | 3 of 15 | 0.82 | 0.21 | 35 / 24 |
+
+("Top-10 shared" shows "x of y" because ties at the cut-off can make the top
+set larger or smaller than 10.)
+
+**What this shows**
+
+* **Node context changes the order on every client.** The rank correlation
+  with the severity-only order is 0.32–0.91, never 1.0. The change is largest
+  on Geth v1.17.6 and smallest on Agave v2.0.24. On Agave most crates are
+  reached from most zones (see `docs/functional-taxonomy.md`, results), so
+  context separates less there.
+* **There are fewer ties.** DepChain uses about 1.4–2.1 times as many distinct
+  score values. Severity-only leaves more equal scores, which a team must order
+  by hand.
+* **EPSS ranks very differently** (ρ 0.19–0.33). EPSS measures how likely an
+  exploit is in general, not what the advisory touches in this node. The two are
+  complementary, and DepChain already uses EPSS only as recorded evidence.
+* Agave v4.5.0 has 5 scored advisories, which is too few to read anything from.
+
+**Example moves (severity-only → DepChain rank)**
+
+* Geth v1.10.26, moved up:
+  * `golang.org/x/net` CVE-2023-44487 (HTTP/2 "Rapid Reset"): 73 → 17.
+  * Four `golang.org/x/crypto` advisories reached from consensus code: 73 → 26.5.
+* Geth v1.10.26, moved down: `github.com/docker/docker` CVE-2019-14271,
+  2 → 24. It is reached only from CLI and tooling code (Geth does not run Docker
+  in the node).
+* Besu 21.10.0, moved up: `jackson-databind` CVE-2026-59889, 69.5 → 25,
+  because consensus code reaches it.
+* Besu 21.10.0, moved down: the Splunk logging library GHSA-94g7-hpv8-h9qm,
+  2.5 → 84, because only CLI and tooling code reaches it.
+  **To check by hand:** in Besu the Splunk appender is configured at runtime,
+  so "CLI only" may understate it. This is a known weakness of mapping zones
+  from Gradle module declarations.
+
+**What this does not show.** A different order is not proof of a better order.
+Which order is *better* needs ground truth: the govulncheck oracle (section 1,
+too few called advisories on Geth) and the Log4Shell backtest (`docs/besu.md`,
+where Log4Shell is #1). RQ3 shows that the structural input matters. RQ2 and
+RQ4 are where we test whether it helps.
